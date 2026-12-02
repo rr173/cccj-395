@@ -9,6 +9,9 @@
   python3 -m emalliance.ctl order-advance --operator http://127.0.0.1:8200 --id T-001
   python3 -m emalliance.ctl order-cancel  --operator http://127.0.0.1:8200 --id T-002
   python3 -m emalliance.ctl order-get     --operator http://127.0.0.1:8200 --id T-001
+  python3 -m emalliance.ctl reconcile-start  --operator http://127.0.0.1:8200 --id R-001
+  python3 -m emalliance.ctl reconcile-resume --operator http://127.0.0.1:8200 --id R-001
+  python3 -m emalliance.ctl reconcile-get    --operator http://127.0.0.1:8200 --id R-001
 """
 from __future__ import annotations
 
@@ -84,6 +87,23 @@ def main(argv=None) -> int:
     ox.add_argument("--operator", required=True)
     ox.add_argument("--id", required=True)
 
+    rs = sub.add_parser("reconcile-start")
+    rs.add_argument("--operator", required=True)
+    rs.add_argument("--id", required=True, help="对账单唯一编号")
+    rs.add_argument("--since", default=None,
+                    help="可选起点 JSON，如 {\"S1\":0,\"operator\":0}")
+
+    rr = sub.add_parser("reconcile-resume")
+    rr.add_argument("--operator", required=True)
+    rr.add_argument("--id", required=True)
+
+    rg = sub.add_parser("reconcile-get")
+    rg.add_argument("--operator", required=True)
+    rg.add_argument("--id", required=True)
+
+    rl = sub.add_parser("reconcile-list")
+    rl.add_argument("--operator", required=True)
+
     args = p.parse_args(argv)
 
     try:
@@ -107,6 +127,15 @@ def main(argv=None) -> int:
             _print(OperatorClient(args.operator).advance_all())
         elif args.cmd == "order-cancel":
             _print(OperatorClient(args.operator).cancel_order(args.id))
+        elif args.cmd == "reconcile-start":
+            since = json.loads(args.since) if args.since else None
+            _print(OperatorClient(args.operator).reconcile_start(args.id, since))
+        elif args.cmd == "reconcile-resume":
+            _print(OperatorClient(args.operator).reconcile_resume(args.id))
+        elif args.cmd == "reconcile-get":
+            _print(OperatorClient(args.operator).reconcile_get(args.id))
+        elif args.cmd == "reconcile-list":
+            _print(OperatorClient(args.operator).reconcile_list())
         return 0
     except ApiError as e:
         _print(e.to_body())

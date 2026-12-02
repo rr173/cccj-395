@@ -35,6 +35,13 @@ from .common import (
     APPROVED, CANCELED, CANCELING, COMMITTING, COMPLETED, CREATED,
     POST_POSTED, POST_PENDING, REJECTED, REJECTING,
     RELEASE_RELEASED, RELEASE_PENDING, SETTLE_SETTLED,
+    J_ATTEMPT_COMMIT, J_ATTEMPT_RELEASE,
+    J_COMMIT_CONFIRMED, J_COMMIT_FAILED, J_COMMIT_UNKNOWN,
+    J_RELEASE_CONFIRMED, J_RELEASE_UNKNOWN,
+    J_SETTLE_CONFIRMED, J_SETTLE_UNKNOWN,
+    J_POST_CONFIRMED, J_POST_UNKNOWN,
+    J_ORDER_APPROVED, J_ORDER_CANCEL_DECIDED, J_ORDER_CREATED,
+    J_ORDER_REJECT_DECIDED,
     ApiError, normalize_rows, payload_hash, net_deltas, require_id, ORDER_ID_RE,
     utc_now_iso,
 )
@@ -63,6 +70,8 @@ class OperatorEngine:
         h = payload_hash(oid, rows)
         net, first_seen = net_deltas(rows)
         snapshot, duplicate = self.store.create_order(oid, rows, h, net, first_seen)
+        if not duplicate:
+            self.store.journal(J_ORDER_CREATED, oid, detail="建单受理")
         return snapshot, duplicate
 
     def cancel_order(self, order_id: str) -> Dict[str, Any]:
@@ -86,7 +95,9 @@ class OperatorEngine:
             elif status == REJECTING:
                 self._run_release_phase(order_id, REJECTED)
             else:  # CREATED / COMMITTING
-                self.store.set_status(order_id, CANCELING)
+                self.store.set_status(order_id, CANCELING,
+                                      journal_kind=J_ORDER_CANCEL_DECIDED,
+                                      journal_detail="运营员受理撤销（获准前）")
                 self._run_release_phase(order_id, CANCELED)
             return self.store.get_order(order_id)
 
@@ -145,7 +156,13 @@ class OperatorEngine:
         outs = [s for s in order["stations"] if s["direction"] == "out"]
         if all(s["commit_status"] == "committed" for s in outs):
             # 不可逆点：全部净转出承诺齐备（无净转出站时空集也算齐备，即纯轧差为零单）
-            self.store.set_status(oid, APPROVED, approved_at=utc_now_iso())
+            approved_at = order.get("approved_at") or utc_now_iso()
+            if order["status"] not in (APPROVED, COMPLETED):
+                self.store.set_status(oid, APPROVED, approved_at=approved_at,
+                                      journal_kind=J_ORDER_APPROVED,
+                                      journal_detail="全部净转出承诺齐备，获准（不可逆）")
+            else:
+                self.store.set_status(oid, APPROVED, approved_at=approved_at)
             self._run_fulfill_phase(oid)
 
     # ---------- 阶段 1：净转出承诺 ----------
@@ -163,37 +180,55 @@ class OperatorEngine:
                                           last_error=f"运营员未配置站点 {sid} 的地址")
                 continue
             self.store.bump_attempts(oid, sid)
+            amount_j = self.store.journal(J_ATTEMPT_COMMIT, oid, sid, "out", amount,
+                                          "发送净转出承诺请求（结果未定）")
             try:
                 resp = client.commit(oid, amount)
             except TransportError as e:
                 # 断联/响应丢失：可能已承诺也可能未到达 -> 不确定，下轮同号重试
+                self.store.journal(J_COMMIT_UNKNOWN, oid, sid, "out", amount, str(e))
                 self.store.update_station(oid, sid, commit_status="unknown", last_error=str(e)[:800])
                 continue
             except ApiError as e:
                 if e.code == "INSUFFICIENT_AVAILABLE":
                     # 唯一的“明确无法足额承诺”：整单不得发放
+                    self.store.journal(J_COMMIT_FAILED, oid, sid, "out", amount,
+                                       f"{e.code}: {e.message}")
                     self.store.update_station(
                         oid, sid, commit_status="failed",
                         last_error=f"{e.code}: {e.message} [{e.details}]"[:800])
                     self.store.set_status(
                         oid, REJECTING,
-                        note=f"净转出站 {sid} 明确无法足额承诺 {amount} 分钟：{e.message}")
+                        note=f"净转出站 {sid} 明确无法足额承诺 {amount} 分钟：{e.message}",
+                        journal_kind=J_ORDER_REJECT_DECIDED,
+                        journal_detail=f"净转出站 {sid} 明确无法足额承诺 {amount} 分钟")
                     return
                 if e.code == "COMMITMENT_RELEASED":
                     # 站端已有收回栅栏：说明该单已被撤销（防御）
+                    self.store.journal(J_COMMIT_FAILED, oid, sid, "out", amount,
+                                       f"{e.code}: {e.message}")
                     self.store.update_station(oid, sid, commit_status="released",
                                               last_error=f"站端状态：{e.code}")
-                    self.store.set_status(oid, CANCELING, note="站端承诺已处于收回状态")
+                    self.store.set_status(oid, CANCELING,
+                                          note="站端承诺已处于收回状态",
+                                          journal_kind=J_ORDER_CANCEL_DECIDED,
+                                          journal_detail="站端已有收回栅栏，转入撤销")
                     return
                 # 其余 HTTP 错误（5xx、内容冲突等）一律按不确定处理，可重试
+                self.store.journal(J_COMMIT_UNKNOWN, oid, sid, "out", amount,
+                                   f"HTTP {e.status} {e.code}: {e.message}")
                 self.store.update_station(
                     oid, sid, commit_status="unknown",
                     last_error=f"HTTP {e.status} {e.code}: {e.message}"[:800])
                 continue
             state = resp.get("state", "committed")
             if state in ("committed", "settled"):
+                self.store.journal(J_COMMIT_CONFIRMED, oid, sid, "out", amount,
+                                   f"站端确认已承诺（attempt={amount_j}）")
                 self.store.update_station(oid, sid, commit_status="committed", last_error="")
             else:
+                self.store.journal(J_COMMIT_UNKNOWN, oid, sid, "out", amount,
+                                   f"未预期的承诺响应状态：{state}")
                 self.store.update_station(oid, sid, commit_status="unknown",
                                           last_error=f"未预期的承诺响应状态：{state}")
 
@@ -210,21 +245,30 @@ class OperatorEngine:
                 self.store.update_station(oid, sid, release_status=RELEASE_PENDING,
                                           last_error=f"运营员未配置站点 {sid} 的地址")
                 continue
+            self.store.journal(J_ATTEMPT_RELEASE, oid, sid, "out", amount,
+                               "发送收回承诺请求（结果未定）")
             try:
                 client.release(oid, amount)
             except TransportError as e:
+                self.store.journal(J_RELEASE_UNKNOWN, oid, sid, "out", amount, str(e))
                 self.store.update_station(oid, sid, release_status=RELEASE_PENDING,
                                           last_error=str(e)[:800])
                 continue
             except ApiError as e:
                 if e.code == "ORDER_SETTLED_IRREVERSIBLE":
                     # 已获准结算却收到收回请求：状态机被绕过才可能发生；记录失败，不翻转结论
+                    self.store.journal(J_RELEASE_UNKNOWN, oid, sid, "out", amount,
+                                       f"{e.code}: {e.message}")
                     self.store.update_station(oid, sid, release_status="failed",
                                               last_error=f"{e.code}: {e.message}"[:800])
                     continue
+                self.store.journal(J_RELEASE_UNKNOWN, oid, sid, "out", amount,
+                                   f"HTTP {e.status} {e.code}: {e.message}")
                 self.store.update_station(oid, sid, release_status=RELEASE_PENDING,
                                           last_error=f"HTTP {e.status} {e.code}: {e.message}"[:800])
                 continue
+            self.store.journal(J_RELEASE_CONFIRMED, oid, sid, "out", amount,
+                               "站端确认收回已落库（结果与承诺对应）")
             self.store.update_station(oid, sid, release_status=RELEASE_RELEASED, last_error="")
 
         fresh = self.store.get_order(oid)
@@ -261,14 +305,19 @@ class OperatorEngine:
                                           last_error=f"运营员未配置站点 {sid} 的地址")
                 continue
             try:
-                client.settle(oid, amount)
+                resp = client.settle(oid, amount)
             except TransportError as e:
+                self.store.journal(J_SETTLE_UNKNOWN, oid, sid, "out", amount, str(e))
                 self.store.update_station(oid, sid, settle_status="pending", last_error=str(e)[:800])
                 continue
             except ApiError as e:
+                self.store.journal(J_SETTLE_UNKNOWN, oid, sid, "out", amount,
+                                   f"HTTP {e.status} {e.code}: {e.message}")
                 self.store.update_station(oid, sid, settle_status="pending",
                                           last_error=f"HTTP {e.status} {e.code}: {e.message}"[:800])
                 continue
+            self.store.journal(J_SETTLE_CONFIRMED, oid, sid, "out", amount,
+                               "站端确认源端结算已落库（遵循获准决定）")
             self.store.update_station(oid, sid, settle_status=SETTLE_SETTLED, last_error="")
 
     # ---------- 阶段 3b：净转入入账 + 办结判定 ----------
@@ -286,15 +335,20 @@ class OperatorEngine:
                                           last_error=f"运营员未配置站点 {sid} 的地址")
                 continue
             try:
-                client.post_in(oid, amount)
+                resp = client.post_in(oid, amount)
             except TransportError as e:
                 # 目标站暂时离线：保持 pending，恢复后凭原单号继续；绝不因此撤销/退款
+                self.store.journal(J_POST_UNKNOWN, oid, sid, "in", amount, str(e))
                 self.store.update_station(oid, sid, post_status=POST_PENDING, last_error=str(e)[:800])
                 continue
             except ApiError as e:
+                self.store.journal(J_POST_UNKNOWN, oid, sid, "in", amount,
+                                   f"HTTP {e.status} {e.code}: {e.message}")
                 self.store.update_station(oid, sid, post_status=POST_PENDING,
                                           last_error=f"HTTP {e.status} {e.code}: {e.message}"[:800])
                 continue
+            self.store.journal(J_POST_CONFIRMED, oid, sid, "in", amount,
+                               "站端确认净转入已实际入账")
             self.store.update_station(oid, sid, post_status=POST_POSTED, last_error="")
 
         fresh = self.store.get_order(oid)

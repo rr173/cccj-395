@@ -467,15 +467,93 @@ def run_demo(fixed: bool) -> int:
         chk.check(dup3.get("duplicate") is True and dup3["status"] == "REJECTED",
                   "T-2026-003 同号同内容重试返回原拒发单，不重新办理")
 
-        # ---------- 6. 全局结局核对 ----------
-        banner("6. 最终核对：各站分钟与全部调拨结局")
+        # ---------- 6. 联盟对账：失联等待、写入不停、恒等式 ----------
+        banner("6. 联盟对账 R-2026-001：覆盖运营员+全部站点，失联等待、结单可复核")
+        # 先制造一个“已获准但目的站尚未入账”的在途单，并让目的站离线
+        rows_in = [{"from": "S1", "to": "S3", "minutes": 50}]
+        op.create_order("T-2026-004", rows_in)
+        stations["S3"].stop()
+        snap4 = op.advance_order("T-2026-004")
+        chk.check(snap4["status"] == "APPROVED"
+                  and next(s for s in snap4["stations"]
+                           if s["station_id"] == "S3")["post_status"] == "pending",
+                  "T-2026-004 已获准，S3 离线：其净转入成为“已获准未入账”在途")
+
+        rec = op.reconcile_start("R-2026-001")
+        chk.check(rec["status"] == "WAITING" and rec.get("statement") is None,
+                  "S3 失联：对账单保持 WAITING，不以缺数结果结单")
+        wait_st = {w["station_id"]: w for w in rec["progress"]["waiting"]["stations"]}
+        chk.check(wait_st.get("S3", {}).get("state") == "unreachable",
+                  "等待进度显式标出 S3 unreachable")
+        # 对账等待期间写入照常：S2 登记实验、T-2026-005 照常办理
+        e5 = stations["S2"].client.register_experiment("EXP-005", 20)
+        chk.check(e5["registered_minutes"] == 370,
+                  "对账等待期间 S2 照常登记 EXP-005=20（不暂停写入、不等静默）")
+        op.create_order("T-2026-005", [{"from": "S2", "to": "S1", "minutes": 20}])
+        chk.check(op.advance_order("T-2026-005")["status"] == "COMPLETED",
+                  "对账期间 T-2026-005 照常办理至 COMPLETED")
+
+        stations["S3"].restart()
+        rec = op.reconcile_resume("R-2026-001")
+        chk.check(rec["status"] == "COMPLETED", "S3 恢复后凭原编号续办，对账单结单")
+        stmt = rec["statement"]
+        assert stmt is not None
+        chk.check(stmt["covers"]["stations"] == ["S1", "S2", "S3"]
+                  and stmt["covers"]["operator"] is True,
+                  "对账单覆盖运营员与全部配置站点")
+        by_rec = {x["station_id"]: x for x in stmt["stations"]}
+        chk.check(by_rec["S1"]["available_minutes"] == 810
+                  and by_rec["S1"]["registered_minutes"] == 60
+                  and by_rec["S2"]["available_minutes"] == 110
+                  and by_rec["S2"]["registered_minutes"] == 370
+                  and by_rec["S3"]["available_minutes"] == 400,
+                  "对账单给出各站可用/已登记分钟（含启用后全部写入）",
+                  json.dumps({k: (v["available_minutes"], v["registered_minutes"])
+                              for k, v in by_rec.items()}, ensure_ascii=False))
+        chk.check(all(isinstance(v["covered_seq"], int) for v in by_rec.values()),
+                  "每位参与方都给出覆盖到的本地记录位置 covered_seq")
+        inflight = stmt["inflight"]
+        item = inflight["pending_inbound"][0] if len(inflight["pending_inbound"]) == 1 else None
+        chk.check(item is not None and item["order_id"] == "T-2026-004"
+                  and item["station_id"] == "S3" and item["minutes"] == 50,
+                  "按目的站列示“已获准尚未入账”的净转入：T-2026-004→S3 50 分钟")
+        chk.check(item is not None and item["operator_decision_seq"] is not None,
+                  "在途明细附运营决定记录位置，可按单号+阶段复核")
+        t = stmt["totals"]
+        chk.check(t["initial_minutes"] == 1800 and t["identity_holds"]
+                  and t["sum_minutes"] == 1800,
+                  "恒等式：Σ可用+已登记+三类在途 == 联盟初始总额 1800",
+                  json.dumps(t, ensure_ascii=False))
+        chk.check(t["pending_inbound_minutes"] == 50 and t["inflight_minutes"] == 50,
+                  "三类在途中仅“待入账 50”一项，无冻结/未收回重复相加")
+        # 同号查询/续办返回同一份结果
+        same = op.reconcile_get("R-2026-001")
+        chk.check(same["statement"] == stmt, "同号结单后再次查询得到同一份结果")
+        chk.check(op.reconcile_resume("R-2026-001")["statement"] == stmt,
+                  "同号续办亦返回同一份已结结果")
+        # 完成 T-2026-004 的入账，下一张单把它纳入
+        snap4 = op.advance_order("T-2026-004")
+        chk.check(snap4["status"] == "COMPLETED"
+                  and stations["S3"].client.account()["available_minutes"] == 450,
+                  "S3 恢复后 T-2026-004 入账，S3 可用 400->450")
+        rec2 = op.reconcile_start("R-2026-002")
+        chk.check(rec2["status"] == "COMPLETED" and rec2["statement"]["totals"]["identity_holds"]
+                  and rec2["statement"]["totals"]["inflight_minutes"] == 0,
+                  "下一张对账单连续纳入后续记录，全部在途清零且恒等式成立")
+        by2 = {x["station_id"]: x for x in rec2["statement"]["stations"]}
+        prev = {x["station_id"]: x for x in stmt["stations"]}
+        chk.check(all(by2[s]["since_seq"] == prev[s]["covered_seq"] for s in ("S1", "S2", "S3")),
+                  "下一张单的起点 = 上一张单的覆盖位置（连续，不跳过早先记录）")
+
+        # ---------- 7. 全局结局核对 ----------
+        banner("7. 最终核对：各站分钟与全部调拨结局")
         expected = {
-            "S1": {"available": 840, "registered": 60, "committed": 0,
-                   "transferred_out": 100, "posted_in": 0},
-            "S2": {"available": 150, "registered": 350, "committed": 0,
-                   "transferred_out": 0, "posted_in": 0},
-            "S3": {"available": 400, "registered": 0, "committed": 0,
-                   "transferred_out": 0, "posted_in": 100},
+            "S1": {"available": 810, "registered": 60, "committed": 0,
+                   "transferred_out": 150, "posted_in": 20},
+            "S2": {"available": 110, "registered": 370, "committed": 0,
+                   "transferred_out": 20, "posted_in": 0},
+            "S3": {"available": 450, "registered": 0, "committed": 0,
+                   "transferred_out": 0, "posted_in": 150},
         }
         all_ok = True
         for sid, exp in expected.items():
@@ -497,9 +575,13 @@ def run_demo(fixed: bool) -> int:
         chk.check(orders["T-2026-001"]["status"] == "COMPLETED", "T-2026-001 = COMPLETED（S3 已入账后办结）")
         chk.check(orders["T-2026-002"]["status"] == "CANCELED", "T-2026-002 = CANCELED（承诺全部收回）")
         chk.check(orders["T-2026-003"]["status"] == "REJECTED", "T-2026-003 = REJECTED（不足额整单拒发并补偿）")
+        chk.check(orders["T-2026-004"]["status"] == "COMPLETED",
+                  "T-2026-004 = COMPLETED（对账后在途转入补记入账）")
+        chk.check(orders["T-2026-005"]["status"] == "COMPLETED",
+                  "T-2026-005 = COMPLETED（对账期间照常办理）")
 
         print("\n  订单结局一览：")
-        for oid in ("T-2026-001", "T-2026-002", "T-2026-003"):
+        for oid in ("T-2026-001", "T-2026-002", "T-2026-003", "T-2026-004", "T-2026-005"):
             o = op.get_order(oid)
             print(f"    {order_brief(o)}")
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,14 +14,17 @@ from .client import StationClient
 from .common import ApiError
 from .operator_engine import OperatorEngine
 from .operator_store import OperatorStore
+from .reconciliation import ReconciliationEngine
 
 
 class OperatorContext:
     def __init__(self, store: OperatorStore, engine: OperatorEngine,
-                 station_configs: Dict[str, Dict[str, Any]]):
+                 station_configs: Dict[str, Dict[str, Any]],
+                 reconciliation: Any = None):
         self.store = store
         self.engine = engine
         self.station_configs = station_configs
+        self.reconciliation = reconciliation
 
 
 def make_operator_handler(ctx: OperatorContext):
@@ -109,6 +113,24 @@ def make_operator_handler(ctx: OperatorContext):
                 snaps = engine.advance_all()
                 return 200, {"orders": snaps}
 
+            # ---- 联盟对账：发起 / 续办 / 查询 ----
+            rec = ctx.reconciliation
+            if path == "/api/reconciliations" and method == "POST":
+                body = self._read_json()
+                rid = body.get("reconciliation_id")
+                result = rec.start(rid, body.get("since"))
+                return (200 if result.get("idempotent") else 201), result
+            if path == "/api/reconciliations" and method == "GET":
+                return 200, {"reconciliations": rec.list()}
+            if (re.fullmatch(r"/api/reconciliations/[^/]+/resume", path) and
+                    method == "POST"):
+                rid = path.split("/")[3]
+                result = rec.resume(rid)
+                return (200 if result.get("idempotent") else 201), result
+            if re.fullmatch(r"/api/reconciliations/[^/]+", path) and method == "GET":
+                rid = path.split("/")[3]
+                return 200, rec.get(rid)
+
             # /api/orders/<oid>/...
             parts = [p for p in path.split("/") if p]
             # ['api', 'orders', '<oid>', 'cancel'|'advance']
@@ -140,7 +162,9 @@ def build_operator(store: OperatorStore, station_urls: Dict[str, str],
     engine = OperatorEngine(store, clients)
     configs = station_configs or {sid: {"id": sid, "base_url": url}
                                   for sid, url in station_urls.items()}
-    ctx = OperatorContext(store=store, engine=engine, station_configs=configs)
+    reconciliation = ReconciliationEngine(store, clients, configs)
+    ctx = OperatorContext(store=store, engine=engine, station_configs=configs,
+                          reconciliation=reconciliation)
     handler_cls = make_operator_handler(ctx)
     httpd = ThreadingHTTPServer((host, port), handler_cls)
     httpd.daemon_threads = True

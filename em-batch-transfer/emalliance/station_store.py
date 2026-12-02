@@ -24,7 +24,9 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .common import ApiError, utc_now_iso
+from .common import (
+    ApiError, PHASE_COMMIT, PHASE_POST, PHASE_RELEASE, PHASE_SETTLE, utc_now_iso,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS account (
@@ -34,7 +36,8 @@ CREATE TABLE IF NOT EXISTS account (
     committed          INTEGER NOT NULL DEFAULT 0,
     registered         INTEGER NOT NULL DEFAULT 0,
     transferred_out    INTEGER NOT NULL DEFAULT 0,
-    posted_in          INTEGER NOT NULL DEFAULT 0
+    posted_in          INTEGER NOT NULL DEFAULT 0,
+    seeded_at          TEXT
 );
 CREATE TABLE IF NOT EXISTS experiments (
     experiment_id TEXT PRIMARY KEY,
@@ -60,9 +63,35 @@ CREATE TABLE IF NOT EXISTS station_orders (
     in_state    TEXT,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
+    posted_ledger_id INTEGER,
     PRIMARY KEY (order_id, station_id)
 );
+CREATE TABLE IF NOT EXISTS station_journal (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    order_id    TEXT,
+    phase       TEXT,
+    amount      INTEGER NOT NULL DEFAULT 0,
+    ledger_id   INTEGER,
+    causal_id   INTEGER NOT NULL DEFAULT 0,
+    note        TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_station_journal_order
+    ON station_journal(order_id, phase, id);
 """
+
+# 站端流水 kind（对账单的因果核对以它为准，而不是 HTTP 送达顺序/时钟）
+J_SEED = "seed"
+J_EXPERIMENT = "experiment"
+J_COMMIT = "commit"
+J_RELEASE = "release"
+J_RELEASE_FENCE = "release_fence"
+J_SETTLE = "settle"
+J_POST_IN = "post_in"
+
+JOURNAL_KINDS = {J_SEED, J_EXPERIMENT, J_COMMIT, J_RELEASE, J_RELEASE_FENCE,
+                 J_SETTLE, J_POST_IN}
 
 
 class StationStore:
@@ -77,7 +106,100 @@ class StationStore:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._seed_account(initial_minutes)
+
+    def _migrate(self) -> None:
+        """兼容已有台账：按当前表结构补列，并把既有记录补进流水（不生成启用前的对账单）。"""
+        with self._lock:
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(account)")}
+            if "seeded_at" not in cols:
+                self._conn.execute("ALTER TABLE account ADD COLUMN seeded_at TEXT")
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(station_orders)")}
+            if "posted_ledger_id" not in cols:
+                self._conn.execute("ALTER TABLE station_orders ADD COLUMN posted_ledger_id INTEGER")
+            if self._conn.execute("SELECT COUNT(*) AS n FROM station_journal").fetchone()["n"]:
+                return  # 已启用过对账流水，无需回填
+            self._backfill_journal()
+
+    def _backfill_journal(self) -> None:
+        """为启用功能前已存在的账目/未结订单补流水，使它们进入首个对账单。"""
+        # 初始额度：以账户创建时间（无则用最早流水/空）作为“播种”记录
+        acc = self._conn.execute(
+            "SELECT * FROM account WHERE station_id=?", (self.station_id,)
+        ).fetchone()
+        if acc is None:
+            return
+        seeded_at = acc["seeded_at"]
+        if not seeded_at:
+            first = self._conn.execute("SELECT MIN(ts) AS ts FROM ledger").fetchone()["ts"]
+            seeded_at = first or utc_now_iso()
+            self._conn.execute("UPDATE account SET seeded_at=? WHERE station_id=?",
+                               (seeded_at, self.station_id))
+        self._conn.execute(
+            "INSERT INTO station_journal(ts, kind, order_id, phase, amount, causal_id, note)"
+            " VALUES (?, 'seed', NULL, NULL, ?, 0, ?)",
+            (seeded_at, acc["initial_minutes"], "账户初始额度（对账启用前已存在）"),
+        )
+        # 已登记实验
+        for r in self._conn.execute(
+            "SELECT experiment_id, minutes, created_at FROM experiments ORDER BY rowid"
+        ).fetchall():
+            self._conn.execute(
+                "INSERT INTO station_journal(ts, kind, order_id, phase, amount, causal_id, note)"
+                " VALUES (?, ?, NULL, NULL, ?, 0, ?)",
+                (r["created_at"], J_EXPERIMENT, r["minutes"], "启用前已登记的本地实验"),
+            )
+        # 未结/已结订单：按站端已有状态补各阶段记录
+        for r in self._conn.execute("SELECT * FROM station_orders ORDER BY created_at").fetchall():
+            oid, amount = r["order_id"], r["amount"]
+            ts = r["created_at"]
+            if r["direction"] == "out":
+                if r["out_state"] in ("committed", "settled"):
+                    lid = self._conn.execute(
+                        "INSERT INTO ledger(ts, kind, ref, delta_available, delta_committed, note)"
+                        " VALUES (?, ?, ?, 0, 0, '启用前已存在的承诺（历史补流）')",
+                        (ts, J_COMMIT, oid),
+                    ).lastrowid
+                    cid = self._conn.execute(
+                        "INSERT INTO station_journal(ts, kind, order_id, phase, amount,"
+                        " ledger_id, causal_id, note) VALUES (?, ?, ?, 'commit', ?, ?, 0, ?)",
+                        (ts, J_COMMIT, oid, amount, lid, "启用前已存在的净转出承诺"),
+                    ).lastrowid
+                    if r["out_state"] == "settled":
+                        lid2 = self._conn.execute(
+                            "INSERT INTO ledger(ts, kind, ref, delta_available, delta_committed, note)"
+                            " VALUES (?, ?, ?, 0, 0, '启用前已存在的结算（历史补流）')",
+                            (ts, J_SETTLE, oid),
+                        ).lastrowid
+                        self._conn.execute(
+                            "INSERT INTO station_journal(ts, kind, order_id, phase, amount,"
+                            " ledger_id, causal_id, note)"
+                            " VALUES (?, ?, ?, 'settle', ?, ?, ?, '启用前已存在的源端结算')",
+                            (ts, J_SETTLE, oid, amount, lid2, cid),
+                        )
+                elif r["out_state"] == "released":
+                    self._conn.execute(
+                        "INSERT INTO station_journal(ts, kind, order_id, phase, amount,"
+                        " causal_id, note) VALUES (?, ?, ?, 'release', ?, 0, ?)",
+                        (r["updated_at"], J_RELEASE, oid, amount,
+                         "启用前已收回/已落栅栏的承诺"),
+                    )
+            elif r["direction"] == "in" and r["in_state"] == "posted":
+                lid = self._conn.execute(
+                    "INSERT INTO ledger(ts, kind, ref, delta_available, note)"
+                    " VALUES (?, ?, ?, 0, '启用前已入账的净转入（历史补流）')",
+                    (ts, J_POST_IN, oid),
+                ).lastrowid
+                self._conn.execute(
+                    "INSERT INTO station_journal(ts, kind, order_id, phase, amount,"
+                    " ledger_id, causal_id, note) VALUES (?, ?, ?, 'post_in', ?, ?, 0, ?)",
+                    (ts, J_POST_IN, oid, amount, lid, "启用前已入账的净转入"),
+                )
+                self._conn.execute(
+                    "UPDATE station_orders SET posted_ledger_id=? WHERE order_id=? AND station_id=?",
+                    (lid, oid, self.station_id),
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -92,10 +214,14 @@ class StationStore:
                     "SELECT station_id FROM account WHERE station_id=?", (self.station_id,)
                 ).fetchone()
                 if row is None:
+                    ts = utc_now_iso()
                     self._conn.execute(
-                        "INSERT INTO account(station_id, initial_minutes, available) VALUES (?,?,?)",
-                        (self.station_id, initial_minutes, initial_minutes),
+                        "INSERT INTO account(station_id, initial_minutes, available, seeded_at)"
+                        " VALUES (?,?,?,?)",
+                        (self.station_id, initial_minutes, initial_minutes, ts),
                     )
+                    self._journal(ts, J_SEED, None, None, initial_minutes, None, 0,
+                                  "账户初始额度")
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._safe_rollback()
@@ -151,12 +277,30 @@ class StationStore:
         return [dict(r) for r in rows]
 
     def _ledger(self, ts: str, kind: str, ref: str,
-                d_avail: int = 0, d_commit: int = 0, d_reg: int = 0, note: str = "") -> None:
-        self._conn.execute(
+                d_avail: int = 0, d_commit: int = 0, d_reg: int = 0, note: str = "") -> int:
+        cur = self._conn.execute(
             "INSERT INTO ledger(ts, kind, ref, delta_available, delta_committed, delta_registered, note)"
             " VALUES (?,?,?,?,?,?,?)",
             (ts, kind, ref, d_avail, d_commit, d_reg, note),
         )
+        return int(cur.lastrowid)
+
+    def _journal(self, ts: str, kind: str, order_id: Optional[str],
+                 phase: Optional[str], amount: int, ledger_id: Optional[int],
+                 causal_id: int = 0, note: str = "") -> int:
+        cur = self._conn.execute(
+            "INSERT INTO station_journal(ts, kind, order_id, phase, amount, ledger_id,"
+            " causal_id, note) VALUES (?,?,?,?,?,?,?,?)",
+            (ts, kind, order_id, phase, amount, ledger_id, causal_id, note),
+        )
+        return int(cur.lastrowid)
+
+    def _latest_journal_id(self, order_id: str, phase: str) -> int:
+        row = self._conn.execute(
+            "SELECT MAX(id) AS id FROM station_journal WHERE order_id=? AND phase=?",
+            (order_id, phase),
+        ).fetchone()
+        return int(row["id"] or 0)
 
     def _account_view(self) -> Dict[str, Any]:
         a = self._account_dict_locked()
@@ -212,6 +356,8 @@ class StationStore:
                 self._ledger(ts, "experiment", experiment_id,
                              d_avail=-minutes, d_reg=minutes,
                              note="值班员登记已用机时（成功不可撤销）")
+                self._journal(ts, J_EXPERIMENT, None, None, minutes, None, 0,
+                              f"本地实验 {experiment_id} 登记成功")
                 view = self._account_view()
                 self._conn.execute("COMMIT")
                 return {"experiment_id": experiment_id, "minutes": minutes,
@@ -276,6 +422,8 @@ class StationStore:
                 )
                 self._ledger(ts, "commit", order_id, d_avail=-amount, d_commit=amount,
                              note="净转出承诺冻结（未办结前不可用于实验或其他调拨）")
+                self._journal(ts, J_COMMIT, order_id, PHASE_COMMIT, amount, None, 0,
+                              "本地承诺实际落库")
                 self._conn.execute("COMMIT")
                 return {"order_id": order_id, "state": "committed", "duplicate": False,
                         **self._account_view()}
@@ -325,6 +473,9 @@ class StationStore:
                     )
                     self._ledger(ts, "release", order_id, d_avail=amount, d_commit=-amount,
                                  note="整单撤销/拒发，收回净转出承诺")
+                    causal = self._latest_journal_id(order_id, PHASE_COMMIT)
+                    self._journal(ts, J_RELEASE, order_id, PHASE_RELEASE, amount, None,
+                                  causal, "本地收回承诺实际落库")
                     self._conn.execute("COMMIT")
                     return {"order_id": order_id, "state": "released", "duplicate": False,
                             "recovered_minutes": amount, **self._account_view()}
@@ -339,6 +490,8 @@ class StationStore:
                 )
                 self._ledger(ts, "release_fence", order_id,
                              note="收回先于承诺到达：登记 released 栅栏，迟到承诺不得生效")
+                self._journal(ts, J_RELEASE_FENCE, order_id, PHASE_RELEASE, amount, None, 0,
+                              "本站无承诺记录，收回先到并落栅栏")
                 self._conn.execute("COMMIT")
                 return {"order_id": order_id, "state": "released", "duplicate": False,
                         "recovered_minutes": 0, "fence": True, **self._account_view()}
@@ -382,6 +535,9 @@ class StationStore:
                 )
                 self._ledger(ts, "settle", order_id, d_commit=-amount,
                              note="整单获准，净转出额度正式离站（不可逆）")
+                causal = self._latest_journal_id(order_id, PHASE_COMMIT)
+                self._journal(ts, J_SETTLE, order_id, PHASE_SETTLE, amount, None,
+                              causal, "运营决定已获准，源端结算实际落库")
                 self._conn.execute("COMMIT")
                 return {"order_id": order_id, "state": "settled", "duplicate": False,
                         **self._account_view()}
@@ -426,11 +582,164 @@ class StationStore:
                     "WHERE station_id=?",
                     (amount, amount, self.station_id),
                 )
-                self._ledger(ts, "post_in", order_id, d_avail=amount,
-                             note="整单获准兑现，净转入机时入账（可立即使用）")
+                lid = self._ledger(ts, "post_in", order_id, d_avail=amount,
+                                   note="整单获准兑现，净转入机时入账（可立即使用）")
+                self._conn.execute(
+                    "UPDATE station_orders SET posted_ledger_id=? WHERE order_id=? AND station_id=?",
+                    (lid, order_id, self.station_id),
+                )
+                self._journal(ts, J_POST_IN, order_id, PHASE_POST, amount, lid, 0,
+                              "本地净转入实际入账")
                 self._conn.execute("COMMIT")
                 return {"order_id": order_id, "state": "posted", "duplicate": False,
                         "posted_minutes": amount, **self._account_view()}
             except BaseException:
                 self._safe_rollback()
                 raise
+
+    # ---------- 对账：确认一段已发生的本地记账范围（checkpoint） ----------
+    def _journal_rows(self, since_id: int, cover_id: int) -> List[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM station_journal WHERE id > ? AND id <= ? ORDER BY id",
+            (since_id, cover_id),
+        ).fetchall()
+
+    def _journal_summary(self, rows: List[sqlite3.Row]) -> Dict[str, int]:
+        s = {"seed": 0, "registered": 0, "posted_in": 0, "committed": 0,
+             "transferred_out": 0, "released": 0, "fence": 0}
+        for r in rows:
+            k, amount = r["kind"], int(r["amount"])
+            if k == J_SEED:
+                s["seed"] += amount
+            elif k == J_EXPERIMENT:
+                s["registered"] += amount
+            elif k == J_POST_IN:
+                s["posted_in"] += amount
+            elif k == J_COMMIT:
+                s["committed"] += amount
+            elif k == J_SETTLE:
+                s["committed"] -= amount
+                s["transferred_out"] += amount
+            elif k == J_RELEASE:
+                s["committed"] -= amount
+                s["released"] += amount
+            elif k == J_RELEASE_FENCE:
+                s["fence"] += amount
+        return s
+
+    def _latest_journal_id_locked(self) -> int:
+        row = self._conn.execute("SELECT MAX(id) AS id FROM station_journal").fetchone()
+        return int(row["id"] or 0)
+
+    def latest_journal_id(self) -> int:
+        with self._lock:
+            return self._latest_journal_id_locked()
+
+    def _row_view(self, r: sqlite3.Row) -> Dict[str, Any]:
+        return {"seq": int(r["id"]), "kind": r["kind"], "ts": r["ts"],
+                "order_id": r["order_id"], "phase": r["phase"],
+                "amount": int(r["amount"]), "ledger_id": r["ledger_id"],
+                "causal_seq": int(r["causal_id"]), "note": r["note"]}
+
+    def _order_stages_at(self, covered: int) -> Dict[str, Dict[str, Any]]:
+        """截至 covered 的逐单调拨阶段位置（与账户投影同一时点，含更早历史）。
+
+        只报告 <= covered 的记录，因此对账单不会把覆盖之后才发生的入账/结算
+        误当成覆盖时点已存在的结果。
+        """
+        rows = self._conn.execute(
+            "SELECT order_id, phase, MAX(id) AS seq, SUM(amount) AS amount,"
+            " MAX(ledger_id) AS ledger_id FROM station_journal"
+            " WHERE id <= ? AND order_id IS NOT NULL AND phase IS NOT NULL"
+            " GROUP BY order_id, phase", (covered,),
+        ).fetchall()
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            out.setdefault(r["order_id"], {})[r["phase"]] = {
+                "seq": int(r["seq"]), "amount": int(r["amount"]),
+                "ledger_id": r["ledger_id"],
+            }
+        return out
+
+    def checkpoint(self, checkpoint_id: str, since: Optional[int] = None) -> Dict[str, Any]:
+        """报告 (since, 本地尾部] 这段连续历史，并给出可供对账选定的安全位置。
+
+        站端不锁定、不暂停写入：它只是把当前本地记录尾部告诉对账方。
+        对账方在所有参与方的“安全位置”交互对齐后再选定同一时点（见 reconciliation.py）。
+        本站的安全位置 = 尾部中满足本地因果顺序（结果不早于其原因）的最大连续位置。
+        本方法幂等、只读，不改变任何账目。
+        """
+        with self._lock:
+            latest = self._latest_journal_id_locked()
+            start = 0 if since is None else int(since)
+            if start < 0:
+                raise ApiError(400, "BAD_REQUEST", "since 必须是非负整数")
+            if start > latest:
+                # 起点比本地历史还新：说明本地历史缺失/被重置，不能假装已覆盖，
+                # 否则会静默跳过 (latest, since] 之间的记录。
+                raise ApiError(
+                    409, "SINCE_BEYOND_LOCAL_HISTORY",
+                    f"对账起点 {start} 超过本站本地流水尾 {latest}，拒绝以缺史结果继续",
+                    {"since": start, "local_tail": latest})
+            rows = self._journal_rows(start, latest)
+            safe = min(self._safe_position(rows, start), latest)
+            view = self._account_at(safe)
+            return {
+                "station_id": self.station_id,
+                "checkpoint_id": checkpoint_id,
+                "since": start,
+                "local_tail": latest,
+                "safe_position": safe,
+                "rows": [self._row_view(r) for r in self._journal_rows(start, safe)],
+                "order_stages": self._order_stages_at(safe),
+                "account": view,
+                "account_is_tail": safe == latest,
+            }
+
+    def _safe_position(self, rows: List[sqlite3.Row], since: int = 0) -> int:
+        """本地因果允许的最小连续前缀尾：任何记录若其依赖尚未出现，则不能越过它。"""
+        by_id = {int(r["id"]): r for r in rows}
+        stop = None
+        for r in rows:
+            rid, kind = int(r["id"]), r["kind"]
+            dep: Optional[int] = None
+            if kind in (J_RELEASE, J_SETTLE):
+                dep = int(r["causal_id"])
+            elif kind == J_POST_IN:
+                dep = self._post_in_dependency(r["order_id"])
+            if dep is not None and dep not in by_id:
+                stop = rid if stop is None else min(stop, rid)
+        if stop is not None:
+            return max(stop - 1, since)
+        return max(int(rows[-1]["id"]) if rows else 0, since)
+
+    def _post_in_dependency(self, order_id: Optional[str]) -> Optional[int]:
+        row = self._conn.execute(
+            "SELECT id FROM station_journal WHERE order_id=? AND phase=? "
+            "ORDER BY id DESC LIMIT 1", (order_id, PHASE_COMMIT),
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    def _account_at(self, covered: int) -> Dict[str, Any]:
+        """用实时账户减去 covered 之后已发生的增量，得到覆盖时点的账户投影。
+
+        覆盖之后若有记录继续发生（对账进行中照常登记/调拨），投影仍然准确；
+        因此无需暂停写入或等台账静默。
+        """
+        revert = self._journal_summary(
+            self._journal_rows(covered, self._latest_journal_id_locked()))
+        live = self._account_dict_locked()
+        view = {
+            "initial_minutes": live["initial_minutes"],
+            "available_minutes": live["available"] + revert["registered"]
+            - revert["posted_in"] + revert["committed"] + revert["transferred_out"],
+            "committed_minutes": live["committed"] - revert["committed"],
+            "registered_minutes": live["registered"] - revert["registered"],
+            "transferred_out_minutes": live["transferred_out"] - revert["transferred_out"],
+            "posted_in_minutes": live["posted_in"] - revert["posted_in"],
+        }
+        view["projection_reconciles"] = (
+            view["available_minutes"] + view["committed_minutes"]
+            + view["registered_minutes"] + view["transferred_out_minutes"]
+            == view["initial_minutes"] + view["posted_in_minutes"])
+        return view

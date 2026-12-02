@@ -8,7 +8,8 @@
 - operator_store  运营员 SQLite 订单库
 - operator_engine 整单状态机与两阶段承诺/补偿编排
 - operator_server 运营员 HTTP 服务
+- reconciliation  联盟对账（按编号发起/续办/查询，因果核对与恒等式）
 - ctl             命令行参考客户端
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

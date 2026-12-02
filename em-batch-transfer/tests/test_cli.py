@@ -80,6 +80,21 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rc, 3)  # TRANSPORT_UNCERTAIN
         self.assertIn("TRANSPORT_UNCERTAIN", err)
 
+    def test_cli_reconcile_flow(self):
+        rc, out, _ = self._run(["reconcile-start", "--operator", self.op.url, "--id", "R-CLI"])
+        self.assertEqual(rc, 0)
+        self.assertIn('"status": "COMPLETED"', out)
+        self.assertIn('"identity_holds": true', out)
+        rc, out, _ = self._run(["reconcile-get", "--operator", self.op.url, "--id", "R-CLI"])
+        self.assertEqual(rc, 0)
+        self.assertIn('"reconciliation_id": "R-CLI"', out)
+        rc, out, _ = self._run(["reconcile-list", "--operator", self.op.url])
+        self.assertEqual(rc, 0)
+        self.assertIn("R-CLI", out)
+        rc, out, _ = self._run(["reconcile-get", "--operator", self.op.url, "--id", "NO-SUCH"])
+        self.assertEqual(rc, 2)
+        self.assertIn("RECONCILIATION_NOT_FOUND", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

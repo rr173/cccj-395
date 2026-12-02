@@ -105,6 +105,12 @@ class StationClient:
     def order_state(self, order_id: str) -> Dict[str, Any]:
         return self.http.request("GET", f"/api/orders/{_quote(order_id)}")[1]
 
+    def checkpoint(self, checkpoint_id: str, since: int = 0) -> Dict[str, Any]:
+        """对账确认：报告 (since, 本地尾部] 这段连续历史与安全位置。"""
+        return self.http.request(
+            "POST", "/api/reconcile/checkpoint",
+            {"checkpoint_id": checkpoint_id, "since": since})[1]
+
     # ---- 演示/测试用故障注入 ----
     def fault_control(self, **kw: Any) -> Dict[str, Any]:
         return self.http.request("POST", "/__fault/control", kw)[1]
@@ -143,3 +149,22 @@ class OperatorClient:
 
     def advance_all(self) -> Dict[str, Any]:
         return self.http.request("POST", "/api/advance-all", {})[1]
+
+    # ---- 联盟对账：按编号发起 / 续办 / 查询 ----
+    def reconcile_start(self, reconciliation_id: str,
+                        since: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"reconciliation_id": reconciliation_id}
+        if since is not None:
+            body["since"] = since
+        return self.http.request("POST", "/api/reconciliations", body)[1]
+
+    def reconcile_resume(self, reconciliation_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "POST", f"/api/reconciliations/{_quote(reconciliation_id)}/resume", {})[1]
+
+    def reconcile_get(self, reconciliation_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "GET", f"/api/reconciliations/{_quote(reconciliation_id)}")[1]
+
+    def reconcile_list(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/reconciliations")[1]

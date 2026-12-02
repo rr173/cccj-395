@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from .common import ApiError, EXPERIMENT_ID_RE, require_id, require_positive_int
+from .common import ApiError, EXPERIMENT_ID_RE, ORDER_ID_RE, require_id, require_positive_int
 from .station_store import StationStore
 
 
@@ -174,6 +174,14 @@ def make_station_handler(ctx: StationContext):
 
             if path == "/api/account" and method == "GET":
                 return 200, store.account()
+
+            if path == "/api/reconcile/checkpoint" and method == "POST":
+                body = self._read_json()
+                cp_id = require_id(body.get("checkpoint_id"), "checkpoint_id", ORDER_ID_RE)
+                since = body.get("since", 0)
+                if isinstance(since, bool) or not isinstance(since, int) or since < 0:
+                    raise ApiError(400, "BAD_REQUEST", "since 必须是非负整数")
+                return 200, store.checkpoint(cp_id, since=since)
 
             if path == "/api/experiments":
                 if method == "GET":
