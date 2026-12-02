@@ -1,0 +1,31 @@
+{
+  "description": "高校电镜机时联批调拨演示配置：三所高校实验站，各自独立服务与数据库。初始可用分钟仅在站端数据库首次创建时写入；重启后以数据库为准。",
+  "operator": {
+    "host": "127.0.0.1",
+    "port": 8200,
+    "db": "data/operator.db"
+  },
+  "stations": [
+    {
+      "id": "S1",
+      "name": "物理学院电镜站",
+      "base_url": "http://127.0.0.1:8101",
+      "initial_minutes": 1000,
+      "db": "data/stations/S1.db"
+    },
+    {
+      "id": "S2",
+      "name": "材料学院电镜站",
+      "base_url": "http://127.0.0.1:8102",
+      "initial_minutes": 500,
+      "db": "data/stations/S2.db"
+    },
+    {
+      "id": "S3",
+      "name": "生命科学电镜站",
+      "base_url": "http://127.0.0.1:8103",
+      "initial_minutes": 300,
+      "db": "data/stations/S3.db"
+    }
+  ]
+}

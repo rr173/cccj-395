@@ -1,0 +1,298 @@
+"""站端 HTTP 服务：每个实验站一个进程、一个 SQLite 文件。
+
+路由（服务本身只代表一个站，故路径不带站号）：
+  GET  /api/health                     健康检查
+  GET  /api/account                    查询可用/已登记/已冻结等分钟
+  GET  /api/experiments                实验登记列表
+  POST /api/experiments                登记已用机时 {experiment_id, minutes}（幂等）
+  PUT  /api/orders/<oid>/commit        净转出承诺 {amount}（幂等）
+  POST /api/orders/<oid>/release       收回承诺 {amount}（幂等，撤销/补偿）
+  POST /api/orders/<oid>/settle        获准后源端结算 {amount}（幂等）
+  POST /api/orders/<oid>/post-in       净转入入账 {amount}（幂等）
+  GET  /api/orders/<oid>               查询本站该单状态（重启/不确定后对账）
+  POST /__fault/control                演示/测试故障注入 {drop_next, match, reset}
+  GET  /__fault/status                 故障状态
+
+故障注入 drop_next：业务事务已提交后丢弃响应并直接断开连接，
+对客户端表现为“响应丢失/链路中断”，而站端效果已持久化。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+from .common import ApiError, EXPERIMENT_ID_RE, require_id, require_positive_int
+from .station_store import StationStore
+
+
+class FaultState:
+    """进程内故障开关（重启即清除，模拟真实链路故障而非持久状态）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.drop_next = 0
+        self.match: Optional[str] = None
+        self.dropped_total = 0
+
+    def arm(self, drop_next: int = 1, match: Optional[str] = None) -> None:
+        with self._lock:
+            self.drop_next = max(0, int(drop_next))
+            self.match = match
+
+    def reset(self) -> None:
+        with self._lock:
+            self.drop_next = 0
+            self.match = None
+
+    def consume_drop(self, path: str) -> bool:
+        with self._lock:
+            if self.drop_next > 0 and (not self.match or self.match in path):
+                self.drop_next -= 1
+                self.dropped_total += 1
+                return True
+            return False
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {"drop_next": self.drop_next, "match": self.match,
+                    "dropped_total": self.dropped_total}
+
+
+class StationContext:
+    def __init__(self, store: StationStore, station_id: str, fault: FaultState):
+        self.store = store
+        self.station_id = station_id
+        self.fault = fault
+
+
+_ORDER_PATH_RE = re.compile(r"^/api/orders/([^/]+)/(commit|release|settle|post-in)$")
+
+
+def make_station_handler(ctx: StationContext):
+    class StationHandler(BaseHTTPRequestHandler):
+        server_version = "EMAllianceStation/1.0"
+        protocol_version = "HTTP/1.1"
+
+        # ctx 在类创建后由工厂绑定到类属性；方法内通过 self.ctx 访问
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            if os.environ.get("EMALLIANCE_QUIET"):
+                return
+            sys.stderr.write(f"[station {self.ctx.station_id}] {self.address_string()} {fmt % args}\n")
+            sys.stderr.flush()
+
+        # ---- 收发工具 ----
+        def _send_json(self, status: int, obj: Dict[str, Any]) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> Dict[str, Any]:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise ApiError(400, "BAD_REQUEST", "Content-Length 不合法")
+            if length <= 0:
+                return {}
+            if length > 1_000_000:
+                raise ApiError(400, "BAD_REQUEST", "请求体过大")
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "BAD_JSON", "请求体不是合法 JSON")
+            if not isinstance(data, dict):
+                raise ApiError(400, "BAD_REQUEST", "请求体必须是 JSON 对象")
+            return data
+
+        def _drop_response(self) -> None:
+            """业务已落库后丢弃响应：直接掐断连接，不发送任何 HTTP 应答。"""
+            if not os.environ.get("EMALLIANCE_QUIET"):
+                sys.stderr.write(
+                    f"[station {self.ctx.station_id}] FAULT 丢弃响应 path={self.path}\n")
+                sys.stderr.flush()
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.connection.close()
+            except OSError:
+                pass
+
+        # ---- 路由 ----
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._dispatch("PUT")
+
+        def _dispatch(self, method: str) -> None:
+            path = self.path.split("?", 1)[0]
+            try:
+                status, payload = self._route(method, path)
+            except ApiError as e:
+                self._send_json(e.status, e.to_body())
+                return
+            except Exception as e:  # 服务端意外错误：不吞掉，返回 500（客户端按不确定重试）
+                import traceback
+                traceback.print_exc()
+                try:
+                    self._send_json(500, {"error": "INTERNAL", "message": f"{type(e).__name__}: {e}"})
+                except OSError:
+                    pass
+                return
+            # 故障注入：业务成功后、应答前丢响应
+            if self.ctx.fault.consume_drop(self.path):
+                self._drop_response()
+                return
+            self._send_json(status, payload)
+
+        def _route(self, method: str, path: str) -> Tuple[int, Dict[str, Any]]:
+            ctx = self.ctx
+            store = ctx.store
+
+            if path == "/api/health" and method == "GET":
+                return 200, {"ok": True, "service": "em-alliance-station",
+                              "station_id": ctx.station_id,
+                              "fault": ctx.fault.status()}
+
+            if path == "/api/account" and method == "GET":
+                return 200, store.account()
+
+            if path == "/api/experiments":
+                if method == "GET":
+                    return 200, {"station_id": ctx.station_id,
+                                 "experiments": store.list_experiments()}
+                if method == "POST":
+                    body = self._read_json()
+                    exp_id = require_id(body.get("experiment_id"), "experiment_id", EXPERIMENT_ID_RE)
+                    minutes = require_positive_int(body.get("minutes"), "minutes")
+                    result = store.register_experiment(exp_id, minutes)
+                    return 200 if result.get("duplicate") else 201, result
+
+            if path == "/__fault/control" and method == "POST":
+                body = self._read_json()
+                if body.get("reset"):
+                    ctx.fault.reset()
+                else:
+                    times = body.get("drop_next", 0)
+                    if times is not None:
+                        if isinstance(times, bool) or not isinstance(times, int) or times < 0:
+                            raise ApiError(400, "BAD_REQUEST", "drop_next 必须是非负整数")
+                        ctx.fault.arm(drop_next=times, match=body.get("match"))
+                return 200, {"ok": True, "fault": ctx.fault.status()}
+
+            if path == "/__fault/status" and method == "GET":
+                return 200, ctx.fault.status()
+
+            m = _ORDER_PATH_RE.fullmatch(path)
+            if m:
+                order_id, action = m.group(1), m.group(2)
+                if action == "commit" and method == "PUT":
+                    body = self._read_json()
+                    amount = require_positive_int(body.get("amount"), "amount")
+                    return 200, store.commit_order(order_id, amount)
+                if action == "release" and method == "POST":
+                    body = self._read_json()
+                    amount = require_positive_int(body.get("amount"), "amount")
+                    return 200, store.release_order(order_id, amount)
+                if action == "settle" and method == "POST":
+                    body = self._read_json()
+                    amount = require_positive_int(body.get("amount"), "amount")
+                    return 200, store.settle_order(order_id, amount)
+                if action == "post-in" and method == "POST":
+                    body = self._read_json()
+                    amount = require_positive_int(body.get("amount"), "amount")
+                    return 200, store.post_incoming(order_id, amount)
+
+            if re.fullmatch(r"^/api/orders/[^/]+$", path) and method == "GET":
+                order_id = path.rsplit("/", 1)[-1]
+                state = store.order_state(order_id)
+                if state is None:
+                    return 404, {"error": "ORDER_NOT_AT_STATION",
+                                 "message": f"本站尚无调拨单 {order_id} 的任何记录",
+                                 "details": {"order_id": order_id, "station_id": ctx.station_id}}
+                return 200, state
+
+            raise ApiError(404, "NOT_FOUND", f"未知路由：{method} {path}")
+
+    StationHandler.ctx = ctx  # type: ignore[attr-defined]
+    return StationHandler
+
+
+def make_station_server(store: StationStore, station_id: str,
+                        host: str = "127.0.0.1", port: int = 0):
+    fault = FaultState()
+    ctx = StationContext(store=store, station_id=station_id, fault=fault)
+    handler_cls = make_station_handler(ctx)
+    httpd = ThreadingHTTPServer((host, port), handler_cls)
+    httpd.daemon_threads = True
+    return httpd, ctx
+
+
+def _load_station_config(config_path: str, station_id: str) -> Dict[str, Any]:
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    for st in cfg.get("stations", []):
+        if st.get("id") == station_id:
+            return st
+    raise SystemExit(f"配置 {config_path} 中找不到站点 {station_id}")
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = argparse.ArgumentParser(description="电镜机时-站端记账服务（每站一个进程/数据库）")
+    parser.add_argument("--station-id", required=True)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--db", default=None, help="SQLite 台账路径，默认 data/stations/<sid>.db")
+    parser.add_argument("--initial-minutes", type=int, default=None)
+    parser.add_argument("--config", default=None, help="演示配置 stations.json，用于补全端口/初始分钟")
+    args = parser.parse_args(argv)
+
+    port = args.port
+    initial = args.initial_minutes
+    if args.config:
+        st = _load_station_config(args.config, args.station_id)
+        if port is None and st.get("base_url"):
+            port = int(re.search(r":(\d+)", st["base_url"]).group(1))
+        if initial is None:
+            initial = int(st.get("initial_minutes", 0))
+    if port is None:
+        parser.error("必须通过 --port 或 --config 提供端口")
+    if initial is None:
+        parser.error("必须通过 --initial-minutes 或 --config 提供初始可用分钟")
+    db_path = args.db or f"data/stations/{args.station_id}.db"
+
+    store = StationStore(db_path, args.station_id, initial)
+    httpd, ctx = make_station_server(store, args.station_id, host=args.host, port=port)
+    actual_port = httpd.server_address[1]
+    print(f"READY station={args.station_id} url=http://{args.host}:{actual_port} "
+          f"db={Path(db_path).resolve()} initial={initial}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

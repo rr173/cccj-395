@@ -1,0 +1,5 @@
+# 本项目仅使用 Python 3.11+ 标准库（http.server / sqlite3 / urllib / unittest / argparse）。
+# 无需 pip install 任何第三方依赖。
+#
+# 若在极简环境中确认 Python 版本：
+#   python3 --version   # 需要 >= 3.10（开发与验证环境为 Python 3.11.2 + SQLite 3.40）

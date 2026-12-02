@@ -1,0 +1,145 @@
+"""HTTP 客户端。
+
+关键语义：任何链路层面的失败（连接被拒、响应丢失、超时、连接重置）都包装成
+TransportError —— 它表示“结果暂时不确定”，调用方必须用原单号同内容重试/查询，
+绝不能把它当成站点明确拒绝。只有收到带稳定错误码的 HTTP 响应才是业务结论。
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, Optional, Tuple
+
+from .common import ApiError
+
+
+class TransportError(Exception):
+    """链路中断 / 响应丢失 / 超时：请求可能已在对端生效，也可能未到达。"""
+
+
+def _loads(raw: bytes) -> Dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else {"data": data}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {"raw": raw.decode("utf-8", errors="replace")}
+
+
+class HttpClient:
+    def __init__(self, base_url: str, timeout: float = 8.0):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None,
+                timeout: Optional[float] = None) -> Tuple[int, Dict[str, Any]]:
+        url = self.base_url + path
+        data = None
+        headers = {"Accept": "application/json"}
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                return resp.status, _loads(resp.read())
+        except urllib.error.HTTPError as e:  # 收到了完整 HTTP 错误响应 = 明确业务结论
+            body = _loads(e.read())
+            code = body.get("error") if isinstance(body, dict) else None
+            message = body.get("message", "") if isinstance(body, dict) else f"HTTP {e.code}"
+            raise ApiError(e.code, code or f"HTTP_{e.code}", message or f"HTTP {e.code}",
+                           body if isinstance(body, dict) else {"raw": body}) from e
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as e:
+            raise TransportError(f"{method} {path} 链路异常：{type(e).__name__}: {e}") from e
+
+
+def _quote(oid: str) -> str:
+    return urllib.parse.quote(oid, safe="")
+
+
+class StationClient:
+    """站端服务客户端（每个站点一个 base_url）。"""
+
+    def __init__(self, station_id: str, base_url: str, timeout: float = 8.0):
+        self.station_id = station_id
+        self.http = HttpClient(base_url, timeout)
+
+    def health(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/health")[1]
+
+    def account(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/account")[1]
+
+    def experiments(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/experiments")[1]
+
+    def register_experiment(self, experiment_id: str, minutes: int) -> Dict[str, Any]:
+        return self.http.request("POST", "/api/experiments",
+                                 {"experiment_id": experiment_id, "minutes": minutes})[1]
+
+    # ---- 调拨四动作，全部以 (order_id) 为幂等键 ----
+    def commit(self, order_id: str, amount: int) -> Dict[str, Any]:
+        """净转出站承诺净转出额（冻结可用分钟）。"""
+        return self.http.request("PUT", f"/api/orders/{_quote(order_id)}/commit",
+                                 {"amount": amount})[1]
+
+    def release(self, order_id: str, amount: int) -> Dict[str, Any]:
+        """撤销/拒发补偿：收回承诺，把冻结额度恢复为可用。"""
+        return self.http.request("POST", f"/api/orders/{_quote(order_id)}/release",
+                                 {"amount": amount})[1]
+
+    def settle(self, order_id: str, amount: int) -> Dict[str, Any]:
+        """整单获准后：承诺额度正式离开本站（已冻结部分转为转出）。"""
+        return self.http.request("POST", f"/api/orders/{_quote(order_id)}/settle",
+                                 {"amount": amount})[1]
+
+    def post_in(self, order_id: str, amount: int) -> Dict[str, Any]:
+        """净转入站入账（获准后才调用，此前不得提前增加可用）。"""
+        return self.http.request("POST", f"/api/orders/{_quote(order_id)}/post-in",
+                                 {"amount": amount})[1]
+
+    def order_state(self, order_id: str) -> Dict[str, Any]:
+        return self.http.request("GET", f"/api/orders/{_quote(order_id)}")[1]
+
+    # ---- 演示/测试用故障注入 ----
+    def fault_control(self, **kw: Any) -> Dict[str, Any]:
+        return self.http.request("POST", "/__fault/control", kw)[1]
+
+    def fault_status(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/__fault/status")[1]
+
+
+class OperatorClient:
+    """联盟运营员服务客户端。"""
+
+    def __init__(self, base_url: str, timeout: float = 8.0):
+        self.http = HttpClient(base_url, timeout)
+
+    def health(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/health")[1]
+
+    def stations(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/stations")[1]
+
+    def create_order(self, order_id: str, rows: list) -> Tuple[int, Dict[str, Any]]:
+        return self.http.request("POST", "/api/orders", {"order_id": order_id, "rows": rows})
+
+    def list_orders(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/orders")[1]
+
+    def get_order(self, order_id: str) -> Dict[str, Any]:
+        return self.http.request("GET", f"/api/orders/{_quote(order_id)}")[1]
+
+    def cancel_order(self, order_id: str) -> Dict[str, Any]:
+        return self.http.request("POST", f"/api/orders/{_quote(order_id)}/cancel", {})[1]
+
+    def advance_order(self, order_id: str) -> Dict[str, Any]:
+        """驱动一次状态机推进（承诺/补偿/兑现/重试）。"""
+        return self.http.request("POST", f"/api/orders/{_quote(order_id)}/advance", {})[1]
+
+    def advance_all(self) -> Dict[str, Any]:
+        return self.http.request("POST", "/api/advance-all", {})[1]

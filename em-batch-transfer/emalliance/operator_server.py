@@ -1,0 +1,192 @@
+"""联盟运营员 HTTP 服务：一单办理的入口与状态查询。"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from .client import StationClient
+from .common import ApiError
+from .operator_engine import OperatorEngine
+from .operator_store import OperatorStore
+
+
+class OperatorContext:
+    def __init__(self, store: OperatorStore, engine: OperatorEngine,
+                 station_configs: Dict[str, Dict[str, Any]]):
+        self.store = store
+        self.engine = engine
+        self.station_configs = station_configs
+
+
+def make_operator_handler(ctx: OperatorContext):
+    class OperatorHandler(BaseHTTPRequestHandler):
+        server_version = "EMAllianceOperator/1.0"
+        protocol_version = "HTTP/1.1"
+        # ctx 在类创建后由工厂绑定到类属性
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            if os.environ.get("EMALLIANCE_QUIET"):
+                return
+            sys.stderr.write(f"[operator] {self.address_string()} {fmt % args}\n")
+            sys.stderr.flush()
+
+        def _send_json(self, status: int, obj: Dict[str, Any]) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> Dict[str, Any]:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise ApiError(400, "BAD_REQUEST", "Content-Length 不合法")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "BAD_JSON", "请求体不是合法 JSON")
+            if not isinstance(data, dict):
+                raise ApiError(400, "BAD_REQUEST", "请求体必须是 JSON 对象")
+            return data
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch("POST")
+
+        def _dispatch(self, method: str) -> None:
+            path = self.path.split("?", 1)[0]
+            try:
+                status, payload = self._route(method, path)
+            except ApiError as e:
+                self._send_json(e.status, e.to_body())
+                return
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                try:
+                    self._send_json(500, {"error": "INTERNAL",
+                                           "message": f"{type(e).__name__}: {e}"})
+                except OSError:
+                    pass
+                return
+            self._send_json(status, payload)
+
+        def _route(self, method: str, path: str):
+            ctx = self.ctx
+            engine = ctx.engine
+
+            if path == "/api/health" and method == "GET":
+                return 200, {"ok": True, "service": "em-alliance-operator",
+                             "stations": sorted(ctx.station_configs.keys())}
+
+            if path == "/api/stations" and method == "GET":
+                return 200, {"stations": list(ctx.station_configs.values())}
+
+            if path == "/api/orders" and method == "POST":
+                body = self._read_json()
+                order_id = body.get("order_id")
+                rows = body.get("rows")
+                snapshot, duplicate = engine.create_order(order_id, rows)
+                snapshot["duplicate"] = duplicate
+                return (200 if duplicate else 201), snapshot
+
+            if path == "/api/orders" and method == "GET":
+                return 200, {"orders": ctx.store.list_orders()}
+
+            if path == "/api/advance-all" and method == "POST":
+                snaps = engine.advance_all()
+                return 200, {"orders": snaps}
+
+            # /api/orders/<oid>/...
+            parts = [p for p in path.split("/") if p]
+            # ['api', 'orders', '<oid>', 'cancel'|'advance']
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "orders":
+                oid = parts[2]
+                action = parts[3]
+                if action == "cancel" and method == "POST":
+                    return 200, engine.cancel_order(oid)
+                if action == "advance" and method == "POST":
+                    return 200, engine.advance_order(oid)
+
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "orders" and method == "GET":
+                oid = parts[2]
+                order = ctx.store.get_order(oid)
+                if order is None:
+                    raise ApiError(404, "ORDER_NOT_FOUND", f"调拨单不存在：{oid}")
+                return 200, order
+
+            raise ApiError(404, "NOT_FOUND", f"未知路由：{method} {path}")
+
+    OperatorHandler.ctx = ctx  # type: ignore[attr-defined]
+    return OperatorHandler
+
+
+def build_operator(store: OperatorStore, station_urls: Dict[str, str],
+                   station_configs: Optional[Dict[str, Dict[str, Any]]] = None,
+                   host: str = "127.0.0.1", port: int = 0, timeout: float = 8.0):
+    clients = {sid: StationClient(sid, url, timeout=timeout) for sid, url in station_urls.items()}
+    engine = OperatorEngine(store, clients)
+    configs = station_configs or {sid: {"id": sid, "base_url": url}
+                                  for sid, url in station_urls.items()}
+    ctx = OperatorContext(store=store, engine=engine, station_configs=configs)
+    handler_cls = make_operator_handler(ctx)
+    httpd = ThreadingHTTPServer((host, port), handler_cls)
+    httpd.daemon_threads = True
+    return httpd, engine
+
+
+def load_station_configs(config_path: str):
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    stations = cfg.get("stations", [])
+    urls = {st["id"]: st["base_url"] for st in stations}
+    configs = {st["id"]: st for st in stations}
+    op_cfg = cfg.get("operator", {})
+    return urls, configs, op_cfg
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = argparse.ArgumentParser(description="电镜机时联批调拨-联盟运营员服务")
+    parser.add_argument("--config", default="config/stations.json",
+                        help="站点演示配置（含各站 base_url 与初始分钟）")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--db", default="data/operator.db")
+    parser.add_argument("--timeout", type=float, default=8.0)
+    args = parser.parse_args(argv)
+
+    urls, configs, op_cfg = load_station_configs(args.config)
+    port = args.port or int(op_cfg.get("port", 8200))
+    host = args.host or op_cfg.get("host", "127.0.0.1")
+    db_path = args.db or op_cfg.get("db", "data/operator.db")
+
+    store = OperatorStore(db_path)
+    httpd, _engine = build_operator(store, urls, configs, host=host, port=port,
+                                    timeout=args.timeout)
+    actual_port = httpd.server_address[1]
+    print(f"READY operator url=http://{host}:{actual_port} db={Path(db_path).resolve()} "
+          f"stations={sorted(urls)}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
