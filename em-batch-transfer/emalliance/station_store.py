@@ -19,13 +19,17 @@ settle 之后任何 release 都被拒绝（整单已获准，不能退还转出�
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
+import hmac
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .common import (
-    ApiError, PHASE_COMMIT, PHASE_POST, PHASE_RELEASE, PHASE_SETTLE, utc_now_iso,
+    ApiError, PHASE_COMMIT, PHASE_POST, PHASE_RELEASE, PHASE_SETTLE,
+    RS_BOOKED, RS_HOLDING, RS_RELEASED, RS_SURRENDERED, RS_VERIFIED,
+    canonical_hash, new_confirmation_token, utc_now_iso,
 )
 
 SCHEMA = """
@@ -79,6 +83,53 @@ CREATE TABLE IF NOT EXISTS station_journal (
 );
 CREATE INDEX IF NOT EXISTS idx_station_journal_order
     ON station_journal(order_id, phase, id);
+
+-- 电镜预约：每个预约号在本站至多一行（同一预约跨站改签时，新旧站各持一行，
+-- 旧站行为 SURRENDERED/VERIFIED 墓碑；本站库只服务一个站）。
+-- 时段为带时区时间归一化后的绝对 epoch 分钟，区间 [start_min, end_min)。
+CREATE TABLE IF NOT EXISTS reservations (
+    reservation_id        TEXT PRIMARY KEY,
+    station_id            TEXT NOT NULL,
+    start_min             INTEGER NOT NULL,
+    end_min               INTEGER NOT NULL,
+    duration_min          INTEGER NOT NULL CHECK (duration_min > 0),
+    tz_label              TEXT NOT NULL DEFAULT '',
+    state                 TEXT NOT NULL,
+    confirmation_seq      INTEGER NOT NULL DEFAULT 1,
+    active_token          TEXT,
+    create_request_id     TEXT,
+    hold_request_id       TEXT,
+    activate_request_id   TEXT,
+    surrender_request_id  TEXT,
+    release_request_id    TEXT,
+    verify_request_id     TEXT,
+    experiment_id          TEXT,
+    verify_minutes        INTEGER,
+    verified_at           TEXT,
+    surrendered_at        TEXT,
+    released_at           TEXT,
+    confirmation_json     TEXT,
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reservations_slot_state
+    ON reservations(state, start_min, end_min);
+-- 站端预约类请求的幂等记录：(操作, 请求号) 为主键，同号同参重放原结果，
+-- 同号异参拒绝；业务失败也落记录，使同号重试得到原办理结论。
+CREATE TABLE IF NOT EXISTS station_requests (
+    op            TEXT NOT NULL,
+    request_id    TEXT NOT NULL,
+    payload_hash  TEXT NOT NULL,
+    status        TEXT NOT NULL,              -- OK / FAILED
+    http_status   INTEGER NOT NULL DEFAULT 200,
+    response_json TEXT,
+    error_code    TEXT,
+    error_message TEXT,
+    details_json  TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (op, request_id)
+);
 """
 
 # 站端流水 kind（对账单的因果核对以它为准，而不是 HTTP 送达顺序/时钟）
@@ -89,9 +140,24 @@ J_RELEASE = "release"
 J_RELEASE_FENCE = "release_fence"
 J_SETTLE = "settle"
 J_POST_IN = "post_in"
+# 预约域事件（order_id 恒为 NULL，不参与调拨因果核对；核销仍写 J_EXPERIMENT）
+J_RES_BOOKED = "reservation_booked"
+J_RES_HOLD = "reservation_hold"
+J_RES_CONFIRMED = "reservation_confirmed"
+J_RES_SURRENDER = "reservation_surrender"
+J_RES_RELEASED = "reservation_released"
 
 JOURNAL_KINDS = {J_SEED, J_EXPERIMENT, J_COMMIT, J_RELEASE, J_RELEASE_FENCE,
-                 J_SETTLE, J_POST_IN}
+                 J_SETTLE, J_POST_IN, J_RES_BOOKED, J_RES_HOLD, J_RES_CONFIRMED,
+                 J_RES_SURRENDER, J_RES_RELEASED}
+
+# 站端预约操作名（station_requests.op 取值）
+OP_CREATE = "reservation_create"
+OP_HOLD = "reservation_hold"
+OP_ACTIVATE = "reservation_activate"
+OP_SURRENDER = "reservation_surrender"
+OP_RELEASE_HOLD = "reservation_release_hold"
+OP_VERIFY = "reservation_verify"
 
 
 class StationStore:
@@ -743,3 +809,576 @@ class StationStore:
             + view["registered_minutes"] + view["transferred_out_minutes"]
             == view["initial_minutes"] + view["posted_in_minutes"])
         return view
+
+    # ================= 电镜预约 / 跨站改签站端动作 =================
+    # 所有预约写操作都在 self._lock 串行化的 BEGIN IMMEDIATE 事务内完成，
+    # 因此“时段重叠检查→插入”“确认凭据校验→状态翻转→扣账→实验登记”
+    # 在多线程并发与进程内重入下都是原子的；SQLite 写锁同时兜底跨进程。
+
+    def _req_record_locked(self, op: str, request_id: str) -> Optional[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM station_requests WHERE op=? AND request_id=?",
+            (op, request_id)).fetchone()
+
+    @staticmethod
+    def _replay_request(rec: sqlite3.Row) -> Tuple[int, Dict[str, Any]]:
+        """重放已受理请求的原办理结果（成功返回原响应；失败抛原业务错误）。"""
+        if rec["status"] == "OK":
+            body = json.loads(rec["response_json"] or "{}")
+            body["duplicate"] = True
+            return 200, body
+        raise ApiError(
+            int(rec["http_status"] or 409),
+            rec["error_code"] or "REQUEST_FAILED",
+            rec["error_message"] or "该请求此前已失败",
+            json.loads(rec["details_json"] or "{}"))
+
+    def _save_request_ok_locked(self, op: str, request_id: str, ph: str,
+                                http_status: int, body: Dict[str, Any]) -> None:
+        self._conn.execute(
+            "INSERT INTO station_requests(op, request_id, payload_hash, status,"
+            " http_status, response_json, created_at, updated_at)"
+            " VALUES (?,?,?,'OK',?,?,?,?)",
+            (op, request_id, ph, http_status,
+             json.dumps(body, ensure_ascii=False), utc_now_iso(), utc_now_iso()))
+
+    def _record_request_failure(self, op: str, request_id: str, ph: str,
+                                e: ApiError) -> None:
+        """业务失败结论持久化（独立事务），使同号重试得到同一失败。"""
+        ts = utc_now_iso()
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO station_requests(op, request_id, payload_hash,"
+                " status, http_status, error_code, error_message, details_json,"
+                " created_at, updated_at) VALUES (?,?,?,'FAILED',?,?,?,?,?,?)",
+                (op, request_id, ph, e.status, e.code, e.message,
+                 json.dumps(e.details, ensure_ascii=False), ts, ts))
+            self._conn.execute("COMMIT")
+        except sqlite3.Error:
+            self._safe_rollback()
+
+    def _check_request_hash_locked(self, rec: sqlite3.Row, ph: str) -> None:
+        if rec["payload_hash"] != ph:
+            raise ApiError(
+                409, "REQUEST_CONTENT_CONFLICT",
+                f"请求号 {rec['request_id']} 已以不同参数受理：同号重试必须内容一致，"
+                "同号异参一律拒绝",
+                {"op": rec["op"], "request_id": rec["request_id"]})
+
+    def reservation_view(self, r: sqlite3.Row) -> Dict[str, Any]:
+        confirmation = None
+        if r["state"] == RS_BOOKED and r["active_token"]:
+            confirmation = {"version": int(r["confirmation_seq"]),
+                            "token": r["active_token"]}
+        verification = None
+        if r["state"] == RS_VERIFIED:
+            verification = {"experiment_id": r["experiment_id"],
+                            "minutes": r["verify_minutes"],
+                            "verified_at": r["verified_at"],
+                            "request_id": r["verify_request_id"]}
+        return {
+            "reservation_id": r["reservation_id"],
+            "station_id": r["station_id"],
+            "slot": {"start_min": r["start_min"], "end_min": r["end_min"],
+                     "duration_min": r["duration_min"], "tz": r["tz_label"]},
+            "state": r["state"],
+            "confirmation_seq": int(r["confirmation_seq"]),
+            "confirmation": confirmation,
+            "verification": verification,
+            "request_ids": {
+                "create": r["create_request_id"], "hold": r["hold_request_id"],
+                "activate": r["activate_request_id"], "surrender": r["surrender_request_id"],
+                "release_hold": r["release_request_id"], "verify": r["verify_request_id"],
+            },
+            "created_at": r["created_at"], "updated_at": r["updated_at"],
+            "surrendered_at": r["surrendered_at"], "released_at": r["released_at"],
+        }
+
+    def get_reservation(self, reservation_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)
+            ).fetchone()
+            return self.reservation_view(row) if row else None
+
+    def list_reservations(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM reservations WHERE station_id=? "
+                "ORDER BY start_min, created_at, reservation_id", (self.station_id,)
+            ).fetchall()
+            return [self.reservation_view(r) for r in rows]
+
+    def _find_conflict_locked(self, start_min: int, end_min: int,
+                              exclude_rid: Optional[str] = None) -> Optional[sqlite3.Row]:
+        """在占用状态（BOOKED/HOLDING/VERIFIED）中找半开区间重叠的预约。"""
+        sql = ("SELECT * FROM reservations WHERE state IN (?,?,?) "
+               "AND start_min < ? AND ? < end_min")
+        params: List[Any] = [RS_BOOKED, RS_HOLDING, RS_VERIFIED, end_min, start_min]
+        if exclude_rid:
+            sql += " AND reservation_id != ?"
+            params.append(exclude_rid)
+        sql += " ORDER BY start_min"
+        return self._conn.execute(sql, params).fetchone()
+
+    @staticmethod
+    def _slot_conflict_error(row: sqlite3.Row, start_min: int, end_min: int) -> ApiError:
+        return ApiError(
+            409, "SLOT_CONFLICT",
+            f"本站时段 [{start_min}, {end_min}) 与预约 {row['reservation_id']} "
+            f"（状态 {row['state']}，时段 [{row['start_min']}, {row['end_min']})）冲突",
+            {"station_id": row["station_id"],
+             "requested": {"start_min": start_min, "end_min": end_min},
+             "conflicting_reservation_id": row["reservation_id"],
+             "conflicting_state": row["state"],
+             "conflicting_slot": {"start_min": row["start_min"],
+                                  "end_min": row["end_min"]}})
+
+    def _fresh_reservation_locked(self, rid: str) -> sqlite3.Row:
+        row = self._conn.execute(
+            "SELECT * FROM reservations WHERE reservation_id=?", (rid,)).fetchone()
+        assert row is not None
+        return row
+
+    # ---------- 建约（运营员受理预约后在本站落正式预约与首版确认） ----------
+    def create_reservation(self, request_id: str, reservation_id: str,
+                          start_min: int, end_min: int,
+                          tz_label: str = "") -> Tuple[int, Dict[str, Any]]:
+        payload = {"op": OP_CREATE, "request_id": request_id,
+                   "reservation_id": reservation_id,
+                   "start_min": start_min, "end_min": end_min, "tz": tz_label}
+        ph = canonical_hash(payload)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rec = self._req_record_locked(OP_CREATE, request_id)
+                if rec is not None:
+                    self._check_request_hash_locked(rec, ph)
+                    self._conn.execute("COMMIT")
+                    return self._replay_request(rec)
+                if self._conn.execute(
+                        "SELECT 1 FROM reservations WHERE reservation_id=?",
+                        (reservation_id,)).fetchone() is not None:
+                    raise ApiError(409, "RESERVATION_ID_ALREADY_AT_STATION",
+                                   f"预约号 {reservation_id} 已存在于本站")
+                conflict = self._find_conflict_locked(start_min, end_min)
+                if conflict is not None:
+                    raise self._slot_conflict_error(conflict, start_min, end_min)
+                ts = utc_now_iso()
+                token = new_confirmation_token()
+                duration = end_min - start_min
+                self._conn.execute(
+                    "INSERT INTO reservations(reservation_id, station_id, start_min,"
+                    " end_min, duration_min, tz_label, state, confirmation_seq,"
+                    " active_token, create_request_id, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,1,?,?,?,?)",
+                    (reservation_id, self.station_id, start_min, end_min, duration,
+                     tz_label, RS_BOOKED, token, request_id, ts, ts))
+                self._journal(ts, J_RES_BOOKED, None, None, duration, None, 0,
+                              f"预约 {reservation_id} 本站建约，签发确认版本 1")
+                view = self.reservation_view(self._fresh_reservation_locked(reservation_id))
+                view["confirmation"]["issued_at"] = ts  # type: ignore[index]
+                body = {"duplicate": False, "request_id": request_id, **view}
+                self._save_request_ok_locked(OP_CREATE, request_id, ph, 201, body)
+                self._conn.execute("COMMIT")
+                return 201, body
+            except ApiError as e:
+                self._safe_rollback()
+                self._record_request_failure(OP_CREATE, request_id, ph, e)
+                raise
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    # ---------- 改签目标锁定（HOLDING 也占用时段日历） ----------
+    def hold_reservation(self, request_id: str, reservation_id: str,
+                         start_min: int, end_min: int,
+                         tz_label: str = "") -> Tuple[int, Dict[str, Any]]:
+        payload = {"op": OP_HOLD, "request_id": request_id,
+                   "reservation_id": reservation_id,
+                   "start_min": start_min, "end_min": end_min, "tz": tz_label}
+        ph = canonical_hash(payload)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rec = self._req_record_locked(OP_HOLD, request_id)
+                if rec is not None:
+                    self._check_request_hash_locked(rec, ph)
+                    self._conn.execute("COMMIT")
+                    return self._replay_request(rec)
+                duration = end_min - start_min
+                ts = utc_now_iso()
+                row = self._conn.execute(
+                    "SELECT * FROM reservations WHERE reservation_id=?",
+                    (reservation_id,)).fetchone()
+                if row is None:
+                    conflict = self._find_conflict_locked(start_min, end_min)
+                    if conflict is not None:
+                        raise self._slot_conflict_error(conflict, start_min, end_min)
+                    self._conn.execute(
+                        "INSERT INTO reservations(reservation_id, station_id, start_min,"
+                        " end_min, duration_min, tz_label, state, confirmation_seq,"
+                        " active_token, hold_request_id, created_at, updated_at)"
+                        " VALUES (?,?,?,?,?,?,?,0,NULL,?,?,?)",
+                        (reservation_id, self.station_id, start_min, end_min, duration,
+                         tz_label, RS_HOLDING, request_id, ts, ts))
+                    self._journal(ts, J_RES_HOLD, None, None, duration, None, 0,
+                                  f"改签 {request_id}：目标站锁定时段 [{start_min},{end_min})")
+                    status = 201
+                else:
+                    if row["state"] == RS_VERIFIED:
+                        raise ApiError(
+                            409, "RESERVATION_ALREADY_VERIFIED",
+                            f"预约 {reservation_id} 在本站已核销，不能作为改签目标",
+                            {"reservation_id": reservation_id,
+                             "experiment_id": row["experiment_id"]})
+                    if row["state"] == RS_BOOKED:
+                        raise ApiError(
+                            409, "RESERVATION_ALREADY_ACTIVE",
+                            f"预约 {reservation_id} 当前有效确认就在本站，不能重复锁定",
+                            {"reservation_id": reservation_id, "state": RS_BOOKED})
+                    if row["state"] == RS_HOLDING and row["hold_request_id"] != request_id:
+                        raise ApiError(
+                            409, "RESERVATION_STATE_CONFLICT",
+                            f"预约 {reservation_id} 在本站已被另一改签请求锁定",
+                            {"reservation_id": reservation_id,
+                             "existing_request_id": row["hold_request_id"]})
+                    if row["state"] in (RS_SURRENDERED, RS_RELEASED):
+                        # 该预约曾在本站生活过（如“改回原站”）：复用墓碑行重新锁定
+                        conflict = self._find_conflict_locked(
+                            start_min, end_min, exclude_rid=reservation_id)
+                        if conflict is not None:
+                            raise self._slot_conflict_error(conflict, start_min, end_min)
+                        self._conn.execute(
+                            "UPDATE reservations SET start_min=?, end_min=?, duration_min=?,"
+                            " tz_label=?, state=?, confirmation_seq=0, active_token=NULL,"
+                            " hold_request_id=?, updated_at=? WHERE reservation_id=?",
+                            (start_min, end_min, duration, tz_label, RS_HOLDING,
+                             request_id, ts, reservation_id))
+                        self._journal(ts, J_RES_HOLD, None, None, duration, None, 0,
+                                      f"改签 {request_id}：复用本站历史预约行重新锁定时段")
+                    else:  # HOLDING 且同请求号（业务幂等兜底）
+                        ts = row["updated_at"]
+                    status = 200 if row["state"] == RS_HOLDING and \
+                        row["hold_request_id"] == request_id else 201
+                view = self.reservation_view(self._fresh_reservation_locked(reservation_id))
+                body = {"duplicate": status == 200, "held": True,
+                        "request_id": request_id, **view}
+                self._save_request_ok_locked(OP_HOLD, request_id, ph, status, body)
+                self._conn.execute("COMMIT")
+                return status, body
+            except ApiError as e:
+                self._safe_rollback()
+                self._record_request_failure(OP_HOLD, request_id, ph, e)
+                raise
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    # ---------- 目标锁定激活：签发该轮唯一新确认（重试返回同一凭据） ----------
+    def activate_reservation(self, request_id: str, reservation_id: str,
+                             confirmation_seq: int) -> Tuple[int, Dict[str, Any]]:
+        if isinstance(confirmation_seq, bool) or not isinstance(confirmation_seq, int) \
+                or confirmation_seq <= 0:
+            raise ApiError(400, "BAD_REQUEST", "confirmation_seq 必须是正整数")
+        payload = {"op": OP_ACTIVATE, "request_id": request_id,
+                   "reservation_id": reservation_id, "confirmation_seq": confirmation_seq}
+        ph = canonical_hash(payload)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rec = self._req_record_locked(OP_ACTIVATE, request_id)
+                if rec is not None:
+                    self._check_request_hash_locked(rec, ph)
+                    self._conn.execute("COMMIT")
+                    return self._replay_request(rec)
+                row = self._fresh_reservation_locked(reservation_id)
+                if row["state"] == RS_BOOKED and row["activate_request_id"] == request_id:
+                    view = self.reservation_view(row)
+                    body = {"duplicate": True, "request_id": request_id, **view}
+                    self._save_request_ok_locked(OP_ACTIVATE, request_id, ph, 200, body)
+                    self._conn.execute("COMMIT")
+                    return 200, body
+                if row["state"] != RS_HOLDING or row["hold_request_id"] != request_id:
+                    raise ApiError(
+                        409, "HOLD_NOT_ACTIVATABLE",
+                        f"预约 {reservation_id} 在本站不是改签 {request_id} 锁定的 HOLDING 状态"
+                        f"（state={row['state']}, hold={row['hold_request_id']}）",
+                        {"reservation_id": reservation_id, "state": row["state"]})
+                ts = utc_now_iso()
+                token = new_confirmation_token()
+                self._conn.execute(
+                    "UPDATE reservations SET state=?, active_token=?, confirmation_seq=?,"
+                    " activate_request_id=?, updated_at=? WHERE reservation_id=?",
+                    (RS_BOOKED, token, confirmation_seq, request_id, ts, reservation_id))
+                self._journal(ts, J_RES_CONFIRMED, None, None, int(row["duration_min"]),
+                              None, 0,
+                              f"改签 {request_id} 目标站签发新确认版本 {confirmation_seq}")
+                view = self.reservation_view(self._fresh_reservation_locked(reservation_id))
+                view["confirmation"]["issued_at"] = ts  # type: ignore[index]
+                body = {"duplicate": False, "request_id": request_id, **view}
+                self._save_request_ok_locked(OP_ACTIVATE, request_id, ph, 200, body)
+                self._conn.execute("COMMIT")
+                return 200, body
+            except ApiError as e:
+                self._safe_rollback()
+                self._record_request_failure(OP_ACTIVATE, request_id, ph, e)
+                raise
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    # ---------- 原站交出核销资格（与核销竞态的关键栅栏） ----------
+    def surrender_reservation(self, request_id: str, reservation_id: str,
+                              confirmation: str) -> Tuple[int, Dict[str, Any]]:
+        payload = {"op": OP_SURRENDER, "request_id": request_id,
+                   "reservation_id": reservation_id, "confirmation": confirmation}
+        ph = canonical_hash(payload)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rec = self._req_record_locked(OP_SURRENDER, request_id)
+                if rec is not None:
+                    self._check_request_hash_locked(rec, ph)
+                    self._conn.execute("COMMIT")
+                    return self._replay_request(rec)
+                row = self._conn.execute(
+                    "SELECT * FROM reservations WHERE reservation_id=?",
+                    (reservation_id,)).fetchone()
+                if row is None:
+                    raise ApiError(404, "RESERVATION_NOT_AT_STATION",
+                                   f"本站没有预约 {reservation_id} 的记录")
+                if row["state"] == RS_VERIFIED:
+                    # 核销先成功：改签必须失败，目标锁定由运营员释放
+                    raise ApiError(
+                        409, "RESERVATION_ALREADY_VERIFIED",
+                        f"预约 {reservation_id} 已在本站核销（实验编号 "
+                        f"{row['experiment_id']}），核销先于资格交出",
+                        {"reservation_id": reservation_id,
+                         "experiment_id": row["experiment_id"],
+                         "verified_at": row["verified_at"],
+                         "minutes": row["verify_minutes"]})
+                if row["state"] == RS_SURRENDERED:
+                    if row["surrender_request_id"] == request_id:
+                        view = self.reservation_view(row)
+                        body = {"duplicate": True, "surrendered": True,
+                                "old_confirmation_revoked": True,
+                                "request_id": request_id, **view}
+                        self._save_request_ok_locked(OP_SURRENDER, request_id, ph, 200, body)
+                        self._conn.execute("COMMIT")
+                        return 200, body
+                    raise ApiError(
+                        409, "RESERVATION_ALREADY_SURRENDERED",
+                        f"预约 {reservation_id} 已由另一改签请求交出资格",
+                        {"reservation_id": reservation_id,
+                         "existing_request_id": row["surrender_request_id"]})
+                if row["state"] != RS_BOOKED:
+                    raise ApiError(
+                        409, "RESERVATION_STATE_CONFLICT",
+                        f"预约 {reservation_id} 当前状态 {row['state']}，不能交出资格")
+                active = row["active_token"]
+                if not active or not hmac.compare_digest(active, confirmation or ""):
+                    raise ApiError(
+                        409, "CONFIRMATION_INVALID",
+                        "改签指定的当前确认与本站有效确认不一致，原预约状态保持不变",
+                        {"reservation_id": reservation_id})
+                ts = utc_now_iso()
+                self._conn.execute(
+                    "UPDATE reservations SET state=?, active_token=NULL,"
+                    " surrender_request_id=?, surrendered_at=?, updated_at=?"
+                    " WHERE reservation_id=?",
+                    (RS_SURRENDERED, request_id, ts, ts, reservation_id))
+                self._journal(ts, J_RES_SURRENDER, None, None, int(row["duration_min"]),
+                              None, 0,
+                              f"改签 {request_id}：原站交出核销资格，旧凭据即刻失效，"
+                              "原时段释放可重新预约")
+                view = self.reservation_view(self._fresh_reservation_locked(reservation_id))
+                body = {"duplicate": False, "surrendered": True,
+                        "old_confirmation_revoked": True,
+                        "request_id": request_id, **view}
+                self._save_request_ok_locked(OP_SURRENDER, request_id, ph, 200, body)
+                self._conn.execute("COMMIT")
+                return 200, body
+            except ApiError as e:
+                self._safe_rollback()
+                self._record_request_failure(OP_SURRENDER, request_id, ph, e)
+                raise
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    # ---------- 改签失败补偿：释放目标时段锁定 ----------
+    def release_hold(self, request_id: str, reservation_id: str) -> Tuple[int, Dict[str, Any]]:
+        payload = {"op": OP_RELEASE_HOLD, "request_id": request_id,
+                   "reservation_id": reservation_id}
+        ph = canonical_hash(payload)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rec = self._req_record_locked(OP_RELEASE_HOLD, request_id)
+                if rec is not None:
+                    self._check_request_hash_locked(rec, ph)
+                    self._conn.execute("COMMIT")
+                    return self._replay_request(rec)
+                row = self._conn.execute(
+                    "SELECT * FROM reservations WHERE reservation_id=?",
+                    (reservation_id,)).fetchone()
+                ts = utc_now_iso()
+                if row is None:
+                    body = {"reservation_id": reservation_id, "station_id": self.station_id,
+                            "state": RS_RELEASED, "released": True, "duplicate": False,
+                            "no_record": True, "request_id": request_id}
+                    self._save_request_ok_locked(OP_RELEASE_HOLD, request_id, ph, 200, body)
+                    self._conn.execute("COMMIT")
+                    return 200, body
+                if row["state"] == RS_BOOKED:
+                    raise ApiError(
+                        409, "RESERVATION_ALREADY_CONFIRMED",
+                        f"预约 {reservation_id} 的目标锁定已激活为有效确认，不得释放")
+                if row["state"] == RS_VERIFIED:
+                    raise ApiError(
+                        409, "RESERVATION_ALREADY_VERIFIED",
+                        f"预约 {reservation_id} 已核销，锁定不能释放")
+                if row["state"] == RS_RELEASED and row["release_request_id"] == request_id:
+                    view = self.reservation_view(row)
+                    body = {"duplicate": True, "released": True,
+                            "request_id": request_id, **view}
+                    self._save_request_ok_locked(OP_RELEASE_HOLD, request_id, ph, 200, body)
+                    self._conn.execute("COMMIT")
+                    return 200, body
+                if row["state"] == RS_HOLDING and row["hold_request_id"] != request_id:
+                    raise ApiError(
+                        409, "RESERVATION_STATE_CONFLICT",
+                        "目标锁定属于另一改签请求，不能由本请求释放",
+                        {"existing_request_id": row["hold_request_id"]})
+                if row["state"] == RS_HOLDING:
+                    self._conn.execute(
+                        "UPDATE reservations SET state=?, active_token=NULL,"
+                        " release_request_id=?, released_at=?, updated_at=?"
+                        " WHERE reservation_id=?",
+                        (RS_RELEASED, request_id, ts, ts, reservation_id))
+                    self._journal(ts, J_RES_RELEASED, None, None,
+                                  int(row["duration_min"]), None, 0,
+                                  f"改签 {request_id} 失败补偿：释放目标时段锁定")
+                view = self.reservation_view(self._fresh_reservation_locked(reservation_id))
+                body = {"duplicate": False, "released": True,
+                        "request_id": request_id, **view}
+                self._save_request_ok_locked(OP_RELEASE_HOLD, request_id, ph, 200, body)
+                self._conn.execute("COMMIT")
+                return 200, body
+            except ApiError as e:
+                self._safe_rollback()
+                self._record_request_failure(OP_RELEASE_HOLD, request_id, ph, e)
+                raise
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    # ---------- 站端离线核销：凭据 + 实验编号，原子扣时长并写现有台账 ----------
+    def verify_reservation(self, request_id: str, reservation_id: str,
+                           confirmation: str, experiment_id: str) -> Tuple[int, Dict[str, Any]]:
+        payload = {"op": OP_VERIFY, "request_id": request_id,
+                   "reservation_id": reservation_id,
+                   "confirmation": confirmation, "experiment_id": experiment_id}
+        ph = canonical_hash(payload)
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rec = self._req_record_locked(OP_VERIFY, request_id)
+                if rec is not None:
+                    self._check_request_hash_locked(rec, ph)
+                    self._conn.execute("COMMIT")
+                    return self._replay_request(rec)
+                row = self._conn.execute(
+                    "SELECT * FROM reservations WHERE reservation_id=?",
+                    (reservation_id,)).fetchone()
+                if row is None:
+                    raise ApiError(404, "RESERVATION_NOT_AT_STATION",
+                                   f"本站没有预约 {reservation_id} 的记录，无法核销")
+                if row["state"] == RS_VERIFIED:
+                    raise ApiError(
+                        409, "RESERVATION_ALREADY_VERIFIED",
+                        f"预约 {reservation_id} 已成功核销（实验编号 "
+                        f"{row['experiment_id']}），同一预约只能核销一次",
+                        {"reservation_id": reservation_id,
+                         "experiment_id": row["experiment_id"],
+                         "verified_at": row["verified_at"],
+                         "original_request_id": row["verify_request_id"]})
+                if row["state"] != RS_BOOKED:
+                    raise ApiError(
+                        409, "CONFIRMATION_INVALID",
+                        f"预约 {reservation_id} 当前状态为 {row['state']}："
+                        "确认凭据已失效（预约可能已改签交出资格），不能核销")
+                active = row["active_token"]
+                if not active or not hmac.compare_digest(active, confirmation or ""):
+                    raise ApiError(
+                        409, "CONFIRMATION_INVALID",
+                        "核销确认凭据无效：请使用该预约当前有效确认",
+                        {"reservation_id": reservation_id})
+                # 实验编号唯一：已被任何登记（含正常入口与其他核销）占用即失败，
+                # 预约状态与凭据保持不变，值班员可换新实验编号用新请求号重试。
+                exp = self._conn.execute(
+                    "SELECT minutes FROM experiments WHERE experiment_id=?",
+                    (experiment_id,)).fetchone()
+                if exp is not None:
+                    raise ApiError(
+                        409, "EXPERIMENT_ID_CONFLICT",
+                        f"实验编号 {experiment_id} 已被其他登记占用"
+                        f"（已登记 {exp['minutes']} 分钟），核销失败且预约仍可用",
+                        {"experiment_id": experiment_id,
+                         "existing_minutes": exp["minutes"]})
+                duration = int(row["duration_min"])
+                acc = self._account_dict_locked()
+                if acc["available"] < duration:
+                    raise ApiError(
+                        409, "INSUFFICIENT_MINUTES",
+                        f"本站可用机时不足：可用 {acc['available']} 分钟，"
+                        f"预约 {reservation_id} 时长 {duration} 分钟；核销失败，预约仍可用",
+                        {"available_minutes": acc["available"],
+                         "required_minutes": duration, "reservation_id": reservation_id})
+                ts = utc_now_iso()
+                # 与 POST /api/experiments 完全相同的台账写法：experiments 行 +
+                # account 扣减 + ledger 流水 + 对账 journal，保证现有台账可查可对账。
+                self._conn.execute(
+                    "INSERT INTO experiments(experiment_id, minutes, created_at)"
+                    " VALUES (?,?,?)", (experiment_id, duration, ts))
+                self._conn.execute(
+                    "UPDATE account SET available=available-?, registered=registered+?"
+                    " WHERE station_id=?", (duration, duration, self.station_id))
+                lid = self._ledger(
+                    ts, J_EXPERIMENT, experiment_id,
+                    d_avail=-duration, d_reg=duration,
+                    note=f"预约 {reservation_id} 核销：扣减预约时长 {duration} 分钟"
+                         f"（确认版本 {row['confirmation_seq']}）")
+                self._journal(ts, J_EXPERIMENT, None, None, duration, lid, 0,
+                              f"预约 {reservation_id} 核销产生实验登记 {experiment_id}")
+                self._conn.execute(
+                    "UPDATE reservations SET state=?, active_token=NULL,"
+                    " experiment_id=?, verify_minutes=?, verified_at=?,"
+                    " verify_request_id=?, updated_at=? WHERE reservation_id=?",
+                    (RS_VERIFIED, experiment_id, duration, ts, request_id, ts,
+                     reservation_id))
+                view = self.reservation_view(self._fresh_reservation_locked(reservation_id))
+                body = {
+                    "reservation_id": reservation_id,
+                    "station_id": self.station_id,
+                    "state": RS_VERIFIED,
+                    "experiment_id": experiment_id,
+                    "minutes": duration,
+                    "verified_at": ts,
+                    "duplicate": False,
+                    "request_id": request_id,
+                    **self._account_view(),
+                    "reservation": view,
+                }
+                self._save_request_ok_locked(OP_VERIFY, request_id, ph, 201, body)
+                self._conn.execute("COMMIT")
+                return 201, body
+            except ApiError as e:
+                self._safe_rollback()
+                self._record_request_failure(OP_VERIFY, request_id, ph, e)
+                raise
+            except BaseException:
+                self._safe_rollback()
+                raise

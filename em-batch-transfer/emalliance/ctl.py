@@ -104,6 +104,63 @@ def main(argv=None) -> int:
     rl = sub.add_parser("reconcile-list")
     rl.add_argument("--operator", required=True)
 
+    # ---- 电镜预约 / 改签 / 站端核销 ----
+    bk = sub.add_parser("booking-create", help="运营端受理预约")
+    bk.add_argument("--operator", required=True)
+    bk.add_argument("--request-id", required=True, help="预约请求号（重试幂等键）")
+    bk.add_argument("--station", required=True, help="站点 id，如 S1")
+    bk.add_argument("--start", required=True, help="带时区整分钟，如 2026-12-10T09:00+08:00")
+    bk.add_argument("--end", required=True, help="带时区整分钟，如 2026-12-10T10:00+08:00")
+
+    bg = sub.add_parser("booking-get")
+    bg.add_argument("--operator", required=True)
+    bg.add_argument("--request-id", required=True)
+
+    ba = sub.add_parser("booking-advance")
+    ba.add_argument("--operator", required=True)
+    ba.add_argument("--request-id", required=True)
+
+    rg = sub.add_parser("reservation-get")
+    rg.add_argument("--operator", required=True)
+    rg.add_argument("--reservation-id", required=True)
+
+    rl2 = sub.add_parser("reservation-list")
+    rl2.add_argument("--operator", required=True)
+
+    rs2 = sub.add_parser("reschedule-create", help="运营端受理跨站改签")
+    rs2.add_argument("--operator", required=True)
+    rs2.add_argument("--request-id", required=True, help="改签请求号")
+    rs2.add_argument("--reservation-id", required=True)
+    rs2.add_argument("--confirmation", required=True, help="当前确认凭据")
+    rs2.add_argument("--target-station", required=True)
+    rs2.add_argument("--start", required=True)
+    rs2.add_argument("--end", required=True)
+
+    rsg = sub.add_parser("reschedule-get")
+    rsg.add_argument("--operator", required=True)
+    rsg.add_argument("--request-id", required=True)
+
+    rsa = sub.add_parser("reschedule-advance")
+    rsa.add_argument("--operator", required=True)
+    rsa.add_argument("--request-id", required=True)
+
+    rsaall = sub.add_parser("reschedule-advance-all")
+    rsaall.add_argument("--operator", required=True)
+
+    sv = sub.add_parser("station-verify", help="站端凭确认凭据+实验编号核销（运营端不可达也可用）")
+    sv.add_argument("--url", required=True, help="本站服务 base_url")
+    sv.add_argument("--reservation-id", required=True)
+    sv.add_argument("--request-id", required=True, help="核销请求号")
+    sv.add_argument("--confirmation", required=True)
+    sv.add_argument("--experiment-id", required=True)
+
+    sr = sub.add_parser("station-reservation")
+    sr.add_argument("--url", required=True)
+    sr.add_argument("--reservation-id", required=True)
+
+    srl = sub.add_parser("station-reservations")
+    srl.add_argument("--url", required=True)
+
     args = p.parse_args(argv)
 
     try:
@@ -136,6 +193,46 @@ def main(argv=None) -> int:
             _print(OperatorClient(args.operator).reconcile_get(args.id))
         elif args.cmd == "reconcile-list":
             _print(OperatorClient(args.operator).reconcile_list())
+        elif args.cmd == "booking-create":
+            status, body = OperatorClient(args.operator).booking_create({
+                "request_id": args.request_id, "station_id": args.station,
+                "start": args.start, "end": args.end})
+            print(f"HTTP {status}", file=sys.stderr)
+            _print(body)
+        elif args.cmd == "booking-get":
+            _print(OperatorClient(args.operator).booking_get(args.request_id))
+        elif args.cmd == "booking-advance":
+            _print(OperatorClient(args.operator).booking_advance(args.request_id))
+        elif args.cmd == "reservation-get":
+            _print(OperatorClient(args.operator).reservation_get(args.reservation_id))
+        elif args.cmd == "reservation-list":
+            _print(OperatorClient(args.operator).reservation_list())
+        elif args.cmd == "reschedule-create":
+            status, body = OperatorClient(args.operator).reschedule_create({
+                "request_id": args.request_id,
+                "reservation_id": args.reservation_id,
+                "confirmation": args.confirmation,
+                "target_station": args.target_station,
+                "start": args.start, "end": args.end})
+            print(f"HTTP {status}", file=sys.stderr)
+            _print(body)
+        elif args.cmd == "reschedule-get":
+            _print(OperatorClient(args.operator).reschedule_get(args.request_id))
+        elif args.cmd == "reschedule-advance":
+            _print(OperatorClient(args.operator).reschedule_advance(args.request_id))
+        elif args.cmd == "reschedule-advance-all":
+            _print(OperatorClient(args.operator).reschedule_advance_all())
+        elif args.cmd == "station-verify":
+            status, body = StationClient("?", args.url).reservation_verify(
+                args.reservation_id,
+                {"request_id": args.request_id, "confirmation": args.confirmation,
+                 "experiment_id": args.experiment_id})
+            print(f"HTTP {status}", file=sys.stderr)
+            _print(body)
+        elif args.cmd == "station-reservation":
+            _print(StationClient("?", args.url).reservation_state(args.reservation_id))
+        elif args.cmd == "station-reservations":
+            _print(StationClient("?", args.url).list_reservations())
         return 0
     except ApiError as e:
         _print(e.to_body())

@@ -16,6 +16,7 @@ from .common import (
     CANCELED, COMPLETED, CREATED, REJECTED,
     POST_NONE, POST_PENDING, RELEASE_NONE,
     SETTLE_NONE, COMMIT_PENDING,
+    REQ_FAILED, REQ_PENDING, REQ_SUCCEEDED,
     ApiError, utc_now_iso,
 )
 
@@ -55,6 +56,7 @@ CREATE TABLE IF NOT EXISTS operator_journal (
     ts         TEXT NOT NULL,
     kind       TEXT NOT NULL,
     order_id   TEXT,
+    ref_id     TEXT,
     station_id TEXT,
     phase      TEXT,
     amount     INTEGER NOT NULL DEFAULT 0,
@@ -72,6 +74,71 @@ CREATE TABLE IF NOT EXISTS reconciliations (
     statement_json    TEXT,
     progress_json     TEXT
 );
+-- 预约请求号台账：预约受理/重试/等待查询的幂等键
+CREATE TABLE IF NOT EXISTS booking_requests (
+    request_id     TEXT PRIMARY KEY,
+    reservation_id TEXT NOT NULL UNIQUE,
+    payload_hash   TEXT NOT NULL,
+    params_json    TEXT NOT NULL,
+    status         TEXT NOT NULL,              -- PENDING / SUCCEEDED / FAILED
+    phase          TEXT NOT NULL DEFAULT 'ACCEPTED',
+    result_json    TEXT,
+    error_status   INTEGER,
+    error_code     TEXT,
+    error_message  TEXT,
+    details_json   TEXT,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    last_error     TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    finished_at    TEXT
+);
+-- 预约主镜像：运营端眼中的当前站点/时段/最新确认与核销结果（查询时向站端同步）
+CREATE TABLE IF NOT EXISTS reservations (
+    reservation_id       TEXT PRIMARY KEY,
+    booking_request_id   TEXT NOT NULL,
+    current_station      TEXT NOT NULL,
+    start_min            INTEGER NOT NULL,
+    end_min              INTEGER NOT NULL,
+    duration_min         INTEGER NOT NULL,
+    start_iso            TEXT NOT NULL DEFAULT '',
+    end_iso              TEXT NOT NULL DEFAULT '',
+    tz_label             TEXT NOT NULL DEFAULT '',
+    confirmation_version INTEGER NOT NULL DEFAULT 1,
+    current_confirmation TEXT,
+    state                TEXT NOT NULL DEFAULT 'PENDING',
+    experiment_id        TEXT,
+    verified_at          TEXT,
+    last_synced_at       TEXT,
+    updated_at           TEXT NOT NULL
+);
+-- 改签请求号台账：跨站改签状态机的持久化阶段与原结果
+CREATE TABLE IF NOT EXISTS reschedule_requests (
+    request_id          TEXT PRIMARY KEY,
+    reservation_id      TEXT NOT NULL,
+    payload_hash        TEXT NOT NULL,
+    params_json         TEXT NOT NULL,
+    status              TEXT NOT NULL,         -- PENDING / SUCCEEDED / FAILED
+    phase               TEXT NOT NULL,
+    target_station      TEXT NOT NULL,
+    start_min           INTEGER NOT NULL,
+    end_min             INTEGER NOT NULL,
+    duration_min        INTEGER NOT NULL,
+    old_confirmation    TEXT NOT NULL DEFAULT '',
+    confirmation_version INTEGER,
+    result_json         TEXT,
+    error_status        INTEGER,
+    error_code          TEXT,
+    error_message       TEXT,
+    details_json        TEXT,
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    last_error          TEXT NOT NULL DEFAULT '',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    finished_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reschedule_reservation
+    ON reschedule_requests(reservation_id, status);
 """
 
 # 允许通过 update_station 修改的列及其取值约束（白名单，防止拼错列名）
@@ -94,7 +161,15 @@ class OperatorStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._backfill_journal()
+
+    def _migrate(self) -> None:
+        """兼容旧运营库：为运营流水补 ref_id（预约号等非调拨引用）。"""
+        with self._lock:
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(operator_journal)")}
+            if "ref_id" not in cols:
+                self._conn.execute("ALTER TABLE operator_journal ADD COLUMN ref_id TEXT")
 
     def _backfill_journal(self) -> None:
         """启用对账前已存在的订单补进运营流水，使它们进入首张对账单。"""
@@ -347,12 +422,14 @@ class OperatorStore:
     # ---------- 运营员流水（append-only，id 即记录位置） ----------
     def journal(self, kind: str, order_id: Optional[str] = None,
                 station_id: Optional[str] = None, phase: Optional[str] = None,
-                amount: int = 0, detail: str = "") -> int:
+                amount: int = 0, detail: str = "",
+                ref_id: Optional[str] = None) -> int:
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO operator_journal(ts, kind, order_id, station_id, phase,"
-                " amount, detail) VALUES (?,?,?,?,?,?,?)",
-                (utc_now_iso(), kind, order_id, station_id, phase, amount, detail[:1000]),
+                "INSERT INTO operator_journal(ts, kind, order_id, ref_id, station_id, phase,"
+                " amount, detail) VALUES (?,?,?,?,?,?,?,?)",
+                (utc_now_iso(), kind, order_id, ref_id, station_id, phase,
+                 amount, detail[:1000]),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -488,3 +565,317 @@ class OperatorStore:
                 best[st["station_id"]] = max(best.get(st["station_id"], 0),
                                               int(st.get("covered_seq") or 0))
         return best
+
+    # ================= 预约 / 改签请求与预约镜像 =================
+    @staticmethod
+    def _booking_row(row: sqlite3.Row) -> Dict[str, Any]:
+        out = dict(row)
+        out["params"] = json.loads(out.pop("params_json") or "{}")
+        out["result"] = json.loads(out.pop("result_json")) if out.get("result_json") else None
+        out["details"] = json.loads(out.pop("details_json")) if out.get("details_json") else None
+        out.pop("result_json", None)
+        out.pop("details_json", None)
+        return out
+
+    @staticmethod
+    def _reschedule_row(row: sqlite3.Row) -> Dict[str, Any]:
+        out = dict(row)
+        out["params"] = json.loads(out.pop("params_json") or "{}")
+        out["result"] = json.loads(out.pop("result_json")) if out.get("result_json") else None
+        out["details"] = json.loads(out.pop("details_json")) if out.get("details_json") else None
+        out.pop("result_json", None)
+        out.pop("details_json", None)
+        return out
+
+    @staticmethod
+    def _reservation_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return dict(row)
+
+    # ---------- 预约请求 ----------
+    def get_booking_request(self, request_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM booking_requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+            return self._booking_row(row) if row else None
+
+    def insert_booking_request(self, request_id: str, reservation_id: str,
+                               params: Dict[str, Any], payload_hash: str
+                               ) -> tuple[Dict[str, Any], bool]:
+        """受理预约请求并建立预约镜像（同一事务）。
+
+        返回 (请求行, 是否本次新建)；并发同号提交时 PK 冲突后返回已存在行与 False，
+        由引擎比对指纹并驱动/拒绝。
+        """
+        ts = utc_now_iso()
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    "INSERT INTO booking_requests(request_id, reservation_id, payload_hash,"
+                    " params_json, status, phase, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
+                    (request_id, reservation_id, payload_hash,
+                     json.dumps(params, ensure_ascii=False, sort_keys=True),
+                     REQ_PENDING, "ACCEPTED", ts, ts))
+                self._conn.execute(
+                    "INSERT INTO reservations(reservation_id, booking_request_id,"
+                    " current_station, start_min, end_min, duration_min, start_iso, end_iso,"
+                    " tz_label, confirmation_version, state, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,1,'PENDING',?)",
+                    (reservation_id, request_id, params["station_id"],
+                     params["start_min"], params["end_min"], params["duration_min"],
+                     params.get("start_iso", ""), params.get("end_iso", ""),
+                     params.get("tz", ""), ts))
+                self._conn.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                self._safe_rollback()
+                existing = self.get_booking_request(request_id)
+                assert existing is not None
+                return existing, False
+            except BaseException:
+                self._safe_rollback()
+                raise
+            return self.get_booking_request(request_id), True  # type: ignore[return-value]
+
+    def bump_booking_attempts(self, request_id: str, last_error: str = "") -> int:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE booking_requests SET attempts=attempts+1, last_error=?,"
+                " updated_at=? WHERE request_id=?",
+                (last_error[:800], utc_now_iso(), request_id))
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT attempts FROM booking_requests WHERE request_id=?",
+                (request_id,)).fetchone()
+            return int(row["attempts"])
+
+    def set_booking_phase(self, request_id: str, phase: str,
+                          last_error: str = "") -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE booking_requests SET phase=?, last_error=?,"
+                " updated_at=? WHERE request_id=?",
+                (phase, last_error[:800], utc_now_iso(), request_id))
+            self._conn.commit()
+
+    def finish_booking_success(self, request_id: str, result: Dict[str, Any]) -> Dict[str, Any]:
+        ts = utc_now_iso()
+        res = result["reservation"]
+        conf = res.get("confirmation") or {}
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    "UPDATE booking_requests SET status=?, phase='DONE', result_json=?,"
+                    " error_code=NULL, error_message=NULL, details_json=NULL,"
+                    " updated_at=?, finished_at=? WHERE request_id=?",
+                    (REQ_SUCCEEDED, json.dumps(result, ensure_ascii=False), ts, ts,
+                     request_id))
+                self._conn.execute(
+                    "UPDATE reservations SET current_station=?, start_min=?, end_min=?,"
+                    " duration_min=?, start_iso=?, end_iso=?, tz_label=?,"
+                    " confirmation_version=?, current_confirmation=?, state=?,"
+                    " last_synced_at=?, updated_at=? WHERE reservation_id=?",
+                    (res["station_id"], res["slot"]["start_min"], res["slot"]["end_min"],
+                     res["slot"]["duration_min"], res["slot"].get("start_iso", ""),
+                     res["slot"].get("end_iso", ""), res["slot"].get("tz", ""),
+                     int(conf.get("version", 1)), conf.get("token"), res["state"],
+                     ts, ts, res["reservation_id"]))
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._safe_rollback()
+                raise
+            return self.get_booking_request(request_id)  # type: ignore[return-value]
+
+    def finish_booking_failure(self, request_id: str, err: ApiError,
+                               phase: Optional[str] = None) -> Dict[str, Any]:
+        ts = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE booking_requests SET status=?, phase=COALESCE(?, phase),"
+                " error_status=?, error_code=?, error_message=?, details_json=?,"
+                " updated_at=?, finished_at=? WHERE request_id=?",
+                (REQ_FAILED, phase, err.status, err.code, err.message[:1000],
+                 json.dumps(err.details, ensure_ascii=False), ts, ts, request_id))
+            self._conn.commit()
+            return self.get_booking_request(request_id)  # type: ignore[return-value]
+
+    def list_pending_booking_ids(self) -> List[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT request_id FROM booking_requests WHERE status=? ORDER BY created_at",
+                (REQ_PENDING,)).fetchall()
+            return [r["request_id"] for r in rows]
+
+    # ---------- 预约镜像 ----------
+    def get_reservation(self, reservation_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reservations WHERE reservation_id=?", (reservation_id,)
+            ).fetchone()
+            return self._reservation_row(row) if row else None
+
+    def list_reservations(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM reservations ORDER BY updated_at, reservation_id"
+            ).fetchall()
+            return [self._reservation_row(r) for r in rows]
+
+    def sync_reservation_from_station(self, reservation_id: str,
+                                      view: Dict[str, Any]) -> Dict[str, Any]:
+        """用站端权威视图同步镜像（只读查询触发；不改站点归属，除非站端状态明确）。"""
+        ts = utc_now_iso()
+        slot = view.get("slot") or {}
+        conf = view.get("confirmation")
+        ver = int(conf["version"]) if conf else None
+        token = conf.get("token") if conf else None
+        verification = view.get("verification")
+        with self._lock:
+            self._conn.execute(
+                "UPDATE reservations SET state=?, confirmation_version=COALESCE(?, confirmation_version),"
+                " current_confirmation=?, experiment_id=?, verified_at=?,"
+                " last_synced_at=?, updated_at=? WHERE reservation_id=?",
+                (view.get("state", "?"), ver, token,
+                 (verification or {}).get("experiment_id"),
+                 (verification or {}).get("verified_at"), ts, ts, reservation_id))
+            self._conn.commit()
+            return self.get_reservation(reservation_id)  # type: ignore[return-value]
+
+    # ---------- 改签请求 ----------
+    def get_reschedule_request(self, request_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reschedule_requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+            return self._reschedule_row(row) if row else None
+
+    def insert_reschedule_request(self, request_id: str, reservation_id: str,
+                                  params: Dict[str, Any], payload_hash: str,
+                                  target_station: str, start_min: int, end_min: int,
+                                  duration_min: int, old_confirmation: str
+                                  ) -> tuple[Dict[str, Any], bool]:
+        """受理改签请求。并发同号提交时返回已存在行与 False。"""
+        ts = utc_now_iso()
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT INTO reschedule_requests(request_id, reservation_id, payload_hash,"
+                    " params_json, status, phase, target_station, start_min, end_min,"
+                    " duration_min, old_confirmation, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (request_id, reservation_id, payload_hash,
+                     json.dumps(params, ensure_ascii=False, sort_keys=True),
+                     REQ_PENDING, "CREATED", target_station, start_min, end_min,
+                     duration_min, old_confirmation, ts, ts))
+                self._conn.commit()
+            except sqlite3.IntegrityError:
+                self._safe_rollback()
+                existing = self.get_reschedule_request(request_id)
+                assert existing is not None
+                return existing, False
+            return self.get_reschedule_request(request_id), True  # type: ignore[return-value]
+
+    def pending_reschedule_for(self, reservation_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reschedule_requests WHERE reservation_id=? AND status=?"
+                " ORDER BY created_at LIMIT 1",
+                (reservation_id, REQ_PENDING)).fetchone()
+            return self._reschedule_row(row) if row else None
+
+    def latest_reschedule_for(self, reservation_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reschedule_requests WHERE reservation_id=?"
+                " ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (reservation_id,)).fetchone()
+            return self._reschedule_row(row) if row else None
+
+    def list_pending_reschedule_ids(self) -> List[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT request_id FROM reschedule_requests WHERE status=? ORDER BY created_at",
+                (REQ_PENDING,)).fetchall()
+            return [r["request_id"] for r in rows]
+
+    def bump_reschedule_attempts(self, request_id: str, last_error: str = "") -> int:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE reschedule_requests SET attempts=attempts+1, last_error=?,"
+                " updated_at=? WHERE request_id=?",
+                (last_error[:800], utc_now_iso(), request_id))
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT attempts FROM reschedule_requests WHERE request_id=?",
+                (request_id,)).fetchone()
+            return int(row["attempts"])
+
+    def set_reschedule_phase(self, request_id: str, phase: str,
+                             last_error: str = "") -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE reschedule_requests SET phase=?, last_error=?,"
+                " updated_at=? WHERE request_id=?",
+                (phase, last_error[:800], utc_now_iso(), request_id))
+            self._conn.commit()
+
+    def stash_reschedule_failure(self, request_id: str, err: ApiError,
+                                 phase: str) -> None:
+        """已判定改签失败但补偿（释放目标锁定）尚未完成：先持久化失败结论，
+        请求仍为 PENDING/补偿阶段；释放成功后由 finish_reschedule_failure 落终态。"""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE reschedule_requests SET status=?, phase=?, error_status=?,"
+                " error_code=?, error_message=?, details_json=?, last_error=?,"
+                " updated_at=? WHERE request_id=?",
+                (REQ_PENDING, phase, err.status, err.code, err.message[:1000],
+                 json.dumps(err.details, ensure_ascii=False), err.message[:800],
+                 utc_now_iso(), request_id))
+            self._conn.commit()
+
+    def finish_reschedule_success(self, request_id: str, result: Dict[str, Any],
+                                  target_station: str, start_min: int, end_min: int,
+                                  start_iso: str, end_iso: str, tz_label: str,
+                                  version: int, token: str) -> Dict[str, Any]:
+        ts = utc_now_iso()
+        reservation_id = result["reservation_id"]
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute(
+                    "UPDATE reschedule_requests SET status=?, phase='DONE',"
+                    " confirmation_version=?, result_json=?, error_status=NULL,"
+                    " error_code=NULL, error_message=NULL, details_json=NULL,"
+                    " updated_at=?, finished_at=? WHERE request_id=?",
+                    (REQ_SUCCEEDED, version,
+                     json.dumps(result, ensure_ascii=False), ts, ts, request_id))
+                # 预约镜像切换到目标站与新时段、新确认；旧确认在原站交出时已失效
+                self._conn.execute(
+                    "UPDATE reservations SET current_station=?, start_min=?, end_min=?,"
+                    " duration_min=?, start_iso=?, end_iso=?, tz_label=?,"
+                    " confirmation_version=?, current_confirmation=?, state='BOOKED',"
+                    " experiment_id=NULL, verified_at=NULL, last_synced_at=?,"
+                    " updated_at=? WHERE reservation_id=?",
+                    (target_station, start_min, end_min, end_min - start_min,
+                     start_iso, end_iso, tz_label, version, token, ts, ts,
+                     reservation_id))
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._safe_rollback()
+                raise
+            return self.get_reschedule_request(request_id)  # type: ignore[return-value]
+
+    def finish_reschedule_failure(self, request_id: str, err: ApiError,
+                                  phase: Optional[str] = None) -> Dict[str, Any]:
+        ts = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE reschedule_requests SET status=?, phase=COALESCE(?, phase),"
+                " error_status=?, error_code=?, error_message=?, details_json=?,"
+                " updated_at=?, finished_at=? WHERE request_id=?",
+                (REQ_FAILED, phase, err.status, err.code, err.message[:1000],
+                 json.dumps(err.details, ensure_ascii=False), ts, ts, request_id))
+            self._conn.commit()
+            return self.get_reschedule_request(request_id)  # type: ignore[return-value]

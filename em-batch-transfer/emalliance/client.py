@@ -51,8 +51,13 @@ class HttpClient:
             body = _loads(e.read())
             code = body.get("error") if isinstance(body, dict) else None
             message = body.get("message", "") if isinstance(body, dict) else f"HTTP {e.code}"
+            # 与服务端 ApiError 口径一致：details 取错误信封内层 details；
+            # 没有内层对象时退化为整个响应体（保留 raw 等信息）。
+            inner = body.get("details") if isinstance(body, dict) else None
+            details = inner if isinstance(inner, dict) else (
+                body if isinstance(body, dict) else {"raw": body})
             raise ApiError(e.code, code or f"HTTP_{e.code}", message or f"HTTP {e.code}",
-                           body if isinstance(body, dict) else {"raw": body}) from e
+                           details) from e
         except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as e:
             raise TransportError(f"{method} {path} 链路异常：{type(e).__name__}: {e}") from e
 
@@ -104,6 +109,40 @@ class StationClient:
 
     def order_state(self, order_id: str) -> Dict[str, Any]:
         return self.http.request("GET", f"/api/orders/{_quote(order_id)}")[1]
+
+    # ---- 电镜预约 / 跨站改签（站端动作，全部以请求号幂等） ----
+    def reservation_create(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        return self.http.request("POST", "/api/reservations/create", payload)
+
+    def reservation_hold(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        return self.http.request("POST", "/api/reservations/hold", payload)
+
+    def reservation_activate(self, reservation_id: str, payload: Dict[str, Any]
+                             ) -> Tuple[int, Dict[str, Any]]:
+        return self.http.request(
+            "POST", f"/api/reservations/{_quote(reservation_id)}/activate", payload)
+
+    def reservation_surrender(self, reservation_id: str, payload: Dict[str, Any]
+                              ) -> Tuple[int, Dict[str, Any]]:
+        return self.http.request(
+            "POST", f"/api/reservations/{_quote(reservation_id)}/surrender", payload)
+
+    def reservation_release_hold(self, reservation_id: str, payload: Dict[str, Any]
+                                 ) -> Tuple[int, Dict[str, Any]]:
+        return self.http.request(
+            "POST", f"/api/reservations/{_quote(reservation_id)}/release-hold", payload)
+
+    def reservation_verify(self, reservation_id: str, payload: Dict[str, Any]
+                          ) -> Tuple[int, Dict[str, Any]]:
+        return self.http.request(
+            "POST", f"/api/reservations/{_quote(reservation_id)}/verify", payload)
+
+    def reservation_state(self, reservation_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "GET", f"/api/reservations/{_quote(reservation_id)}")[1]
+
+    def list_reservations(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/reservations")[1]
 
     def checkpoint(self, checkpoint_id: str, since: int = 0) -> Dict[str, Any]:
         """对账确认：报告 (since, 本地尾部] 这段连续历史与安全位置。"""
@@ -168,3 +207,37 @@ class OperatorClient:
 
     def reconcile_list(self) -> Dict[str, Any]:
         return self.http.request("GET", "/api/reconciliations")[1]
+
+    # ---- 电镜预约 / 跨站改签（运营端入口） ----
+    def booking_create(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        return self.http.request("POST", "/api/bookings", payload)
+
+    def booking_get(self, request_id: str) -> Dict[str, Any]:
+        return self.http.request("GET", f"/api/bookings/{_quote(request_id)}")[1]
+
+    def booking_advance(self, request_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "POST", f"/api/bookings/{_quote(request_id)}/advance", {})[1]
+
+    def reservation_get(self, reservation_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "GET", f"/api/reservations/{_quote(reservation_id)}")[1]
+
+    def reservation_list(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/reservations")[1]
+
+    def reschedule_create(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        return self.http.request("POST", "/api/reschedules", payload)
+
+    def reschedule_get(self, request_id: str) -> Dict[str, Any]:
+        return self.http.request("GET", f"/api/reschedules/{_quote(request_id)}")[1]
+
+    def reschedule_advance(self, request_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "POST", f"/api/reschedules/{_quote(request_id)}/advance", {})[1]
+
+    def reschedule_advance_all(self) -> Dict[str, Any]:
+        return self.http.request("POST", "/api/reschedules/advance-all", {})[1]
+
+    def reservation_requests_advance_all(self) -> Dict[str, Any]:
+        return self.http.request("POST", "/api/reservation-requests/advance-all", {})[1]

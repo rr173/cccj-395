@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -11,6 +12,102 @@ from typing import Any, Dict, List, Optional, Tuple
 ORDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 EXPERIMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 STATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+# 预约号由运营员生成（R- 前缀 + 随机十六进制）；也兼容外部给出的同形编号
+RESERVATION_ID_RE = re.compile(r"^R-[A-Za-z0-9][A-Za-z0-9._-]{1,63}$")
+# 预约/改签/核销的客户端请求号（三类操作各自独立幂等空间）
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+
+# ---- 预约时段与确认状态 ----
+# 站端预约行状态：
+#   HOLDING      改签目标时段已锁定、尚未发出新确认（等待原站交出资格）
+#   BOOKED       当前有效预约，持有可核销确认凭据
+#   SURRENDERED  原站已交出核销资格：旧凭据即刻失效，原时段释放可再约
+#   VERIFIED     已核销（实验登记已入账）；时段仍算占用
+#   RELEASED     改签失败补偿：目标锁定已释放（墓碑，不再占用时段）
+RS_HOLDING = "HOLDING"
+RS_BOOKED = "BOOKED"
+RS_SURRENDERED = "SURRENDERED"
+RS_VERIFIED = "VERIFIED"
+RS_RELEASED = "RELEASED"
+# 仍占用站端时段日历的状态（已核销时段同样不可重叠再卖）
+RS_OCCUPYING = {RS_BOOKED, RS_HOLDING, RS_VERIFIED}
+
+# 运营端请求状态（预约/改签请求号的办理结论）
+REQ_PENDING = "PENDING"        # 已受理但结果未明/仍在推进，可查询等待、凭号续办
+REQ_SUCCEEDED = "SUCCEEDED"   # 已办结，重试返回原结果
+REQ_FAILED = "FAILED"         # 确定性业务失败，重试返回原失败结论
+
+# 改签状态机阶段（持久化，重启后凭原请求号继续）
+RS_PHASE_CREATED = "CREATED"
+RS_PHASE_TARGET_HELD = "TARGET_HELD"          # 目标站已锁定等长时段
+RS_PHASE_SURRENDERED = "SURRENDERED"          # 原站已交出资格、旧凭据失效
+RS_PHASE_TARGET_CONFIRMED = "TARGET_CONFIRMED"  # 目标站已发新确认
+RS_PHASE_RELEASING = "RELEASING_TARGET"       # 失败补偿：释放目标锁定
+
+
+def new_reservation_id() -> str:
+    return "R-" + secrets.token_hex(8).upper()
+
+
+def new_confirmation_token() -> str:
+    """确认凭据明文：只在签发响应中给出一次；站端库存其明文用于离线核销比对
+    （本系统为联盟内小规模部署，与实验编号/订单号同属本地 SQLite 台账）。"""
+    return "conf_" + secrets.token_hex(24)
+
+
+def canonical_hash(obj: Any) -> str:
+    """请求内容指纹：同号异参判定用；键排序保证语义一致。"""
+    canonical = json.dumps(obj, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def parse_slot_bound(value: Any, field: str) -> Tuple[int, str]:
+    """把带时区的整分钟时间解析为 (绝对 epoch 分钟, 规范化 ISO 字符串)。
+
+    区间语义 [start, end)： epoch 分钟为“自 1970-01-01T00:00Z 起的整分钟数”，
+    不同时区的同一绝对时刻得到相同值，因此跨站时段冲突按绝对时间比较。
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ApiError(400, "BAD_REQUEST", f"{field} 必须是带时区的 ISO 8601 整分钟时间字符串")
+    text = value.strip()
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        raise ApiError(400, "BAD_REQUEST", f"{field} 不是合法 ISO 8601 时间：{value!r}")
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ApiError(400, "TIMEZONE_REQUIRED",
+                      f"{field} 必须带时区偏移（例如 2026-12-10T09:00+08:00 或 ...Z）")
+    if dt.second != 0 or dt.microsecond != 0:
+        raise ApiError(400, "NOT_WHOLE_MINUTE",
+                        f"{field} 必须是整分钟（秒与微秒为 0）：{value!r}")
+    epoch_min = int(dt.timestamp()) // 60
+    offset = dt.utcoffset()
+    total_min = int(offset.total_seconds() // 60) if offset is not None else 0
+    sign = "+" if total_min >= 0 else "-"
+    total_min = abs(total_min)
+    tz_label = f"{sign}{total_min // 60:02d}:{total_min % 60:02d}"
+    return epoch_min, dt.isoformat(timespec="minutes"), tz_label
+
+
+def parse_slot(start: Any, end: Any) -> Dict[str, Any]:
+    """校验并归一化一个预约时段；返回 epoch 分钟区间与时长。"""
+    s_min, s_iso, tz = parse_slot_bound(start, "start")
+    e_min, e_iso, _tz = parse_slot_bound(end, "end")
+    if e_min <= s_min:
+        raise ApiError(400, "BAD_SLOT_RANGE",
+                        f"end 必须严格晚于 start：start={start!r}, end={end!r}")
+    return {"start_min": s_min, "end_min": e_min,
+            "duration_min": e_min - s_min, "start_iso": s_iso, "end_iso": e_iso,
+            "tz": tz}
+
+
+def intervals_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
+    """半开区间 [a_start, a_end) 与 [b_start, b_end) 是否相交。
+    首尾相接（a_end == b_start）不算冲突。"""
+    return a_start < b_end and b_start < a_end
 
 # ---- 整单状态机（运营员侧持久化） ----
 CREATED = "CREATED"            # 已建单，尚未开始承诺

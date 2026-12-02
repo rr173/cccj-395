@@ -29,7 +29,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from .common import ApiError, EXPERIMENT_ID_RE, ORDER_ID_RE, require_id, require_positive_int
+from .common import (
+    ApiError, EXPERIMENT_ID_RE, ORDER_ID_RE, REQUEST_ID_RE, RESERVATION_ID_RE,
+    require_id, require_positive_int,
+)
 from .station_store import StationStore
 
 
@@ -74,6 +77,18 @@ class StationContext:
 
 
 _ORDER_PATH_RE = re.compile(r"^/api/orders/([^/]+)/(commit|release|settle|post-in)$")
+_RES_ACTION_PATH_RE = re.compile(
+    r"^/api/reservations/([^/]+)/(activate|surrender|release-hold|verify)$")
+
+
+def _require_epoch_minutes(body: Dict[str, Any]) -> Tuple[int, int]:
+    start = body.get("start_min")
+    end = body.get("end_min")
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        raise ApiError(400, "BAD_REQUEST", "start_min 必须是非负整数（绝对 epoch 分钟）")
+    if isinstance(end, bool) or not isinstance(end, int) or end <= start:
+        raise ApiError(400, "BAD_REQUEST", "end_min 必须是大于 start_min 的整数")
+    return start, end
 
 
 def make_station_handler(ctx: StationContext):
@@ -193,6 +208,61 @@ def make_station_handler(ctx: StationContext):
                     minutes = require_positive_int(body.get("minutes"), "minutes")
                     result = store.register_experiment(exp_id, minutes)
                     return 200 if result.get("duplicate") else 201, result
+
+            # ---- 电镜预约：建约 / 改签锁定 / 激活 / 交出资格 / 释放 / 核销 / 查询 ----
+            if path == "/api/reservations" and method == "GET":
+                return 200, {"station_id": ctx.station_id,
+                             "reservations": store.list_reservations()}
+
+            if path in ("/api/reservations/create", "/api/reservations/hold") and method == "POST":
+                body = self._read_json()
+                req_id = require_id(body.get("request_id"), "request_id", REQUEST_ID_RE)
+                rid = require_id(body.get("reservation_id"), "reservation_id", RESERVATION_ID_RE)
+                start_min, end_min = _require_epoch_minutes(body)
+                tz_label = body.get("tz", "")
+                if tz_label is not None and not isinstance(tz_label, str):
+                    raise ApiError(400, "BAD_REQUEST", "tz 必须是字符串")
+                if path.endswith("/create"):
+                    return store.create_reservation(
+                        req_id, rid, start_min, end_min, tz_label)
+                return store.hold_reservation(
+                    req_id, rid, start_min, end_min, tz_label)
+
+            mres = _RES_ACTION_PATH_RE.fullmatch(path)
+            if mres and method == "POST":
+                rid, action = mres.group(1), mres.group(2)
+                body = self._read_json()
+                req_id = require_id(body.get("request_id"), "request_id", REQUEST_ID_RE)
+                if action == "activate":
+                    seq = body.get("confirmation_seq")
+                    if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+                        raise ApiError(400, "BAD_REQUEST", "confirmation_seq 必须是正整数")
+                    return store.activate_reservation(req_id, rid, seq)
+                if action == "surrender":
+                    confirmation = body.get("confirmation")
+                    if not isinstance(confirmation, str) or not confirmation:
+                        raise ApiError(400, "BAD_REQUEST", "confirmation 不能为空")
+                    return store.surrender_reservation(req_id, rid, confirmation)
+                if action == "release-hold":
+                    return store.release_hold(req_id, rid)
+                if action == "verify":
+                    confirmation = body.get("confirmation")
+                    if not isinstance(confirmation, str) or not confirmation:
+                        raise ApiError(400, "BAD_REQUEST", "confirmation 不能为空")
+                    exp_id = require_id(body.get("experiment_id"), "experiment_id",
+                                        EXPERIMENT_ID_RE)
+                    return store.verify_reservation(
+                        req_id, rid, confirmation, exp_id)
+
+            if re.fullmatch(r"^/api/reservations/[^/]+$", path) and method == "GET":
+                rid = path.rsplit("/", 1)[-1]
+                view = store.get_reservation(rid)
+                if view is None:
+                    return 404, {"error": "RESERVATION_NOT_AT_STATION",
+                                 "message": f"本站尚无预约 {rid} 的记录",
+                                 "details": {"reservation_id": rid,
+                                             "station_id": ctx.station_id}}
+                return 200, view
 
             if path == "/__fault/control" and method == "POST":
                 body = self._read_json()

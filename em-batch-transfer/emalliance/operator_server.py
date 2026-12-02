@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 
 from .client import StationClient
 from .common import ApiError
+from .booking_engine import BookingEngine
 from .operator_engine import OperatorEngine
 from .operator_store import OperatorStore
 from .reconciliation import ReconciliationEngine
@@ -20,11 +21,12 @@ from .reconciliation import ReconciliationEngine
 class OperatorContext:
     def __init__(self, store: OperatorStore, engine: OperatorEngine,
                  station_configs: Dict[str, Dict[str, Any]],
-                 reconciliation: Any = None):
+                 reconciliation: Any = None, bookings: Any = None):
         self.store = store
         self.engine = engine
         self.station_configs = station_configs
         self.reconciliation = reconciliation
+        self.bookings = bookings
 
 
 def make_operator_handler(ctx: OperatorContext):
@@ -98,6 +100,45 @@ def make_operator_handler(ctx: OperatorContext):
             if path == "/api/stations" and method == "GET":
                 return 200, {"stations": list(ctx.station_configs.values())}
 
+            # ---- 电镜预约 / 跨站改签 / 请求号查询续办 ----
+            bookings = ctx.bookings
+            if path == "/api/bookings" and method == "POST":
+                body = self._read_json()
+                snap = bookings.create_booking(body)
+                return int(snap.get("http_status") or 200), snap
+            # RESTful 集合别名：POST /api/reservations 等价于 POST /api/bookings
+            if path == "/api/reservations" and method == "POST":
+                body = self._read_json()
+                snap = bookings.create_booking(body)
+                return int(snap.get("http_status") or 200), snap
+            if re.fullmatch(r"/api/bookings/[^/]+", path) and method == "GET":
+                rid = path.split("/")[3]
+                return 200, bookings.get_booking(rid)
+            if re.fullmatch(r"/api/bookings/[^/]+/advance", path) and method == "POST":
+                rid = path.split("/")[3]
+                return 200, bookings.advance_booking(rid)
+
+            if path == "/api/reservations" and method == "GET":
+                return 200, {"reservations": bookings.list_reservations()}
+            if re.fullmatch(r"/api/reservations/[^/]+", path) and method == "GET":
+                rid = path.split("/")[3]
+                return 200, bookings.get_reservation(rid)
+
+            if path == "/api/reschedules" and method == "POST":
+                body = self._read_json()
+                snap = bookings.create_reschedule(body)
+                return int(snap.get("http_status") or 200), snap
+            if path == "/api/reschedules/advance-all" and method == "POST":
+                return 200, bookings.advance_all_requests()
+            if re.fullmatch(r"/api/reschedules/[^/]+/advance", path) and method == "POST":
+                rid = path.split("/")[3]
+                return 200, bookings.advance_reschedule(rid)
+            if re.fullmatch(r"/api/reschedules/[^/]+", path) and method == "GET":
+                rid = path.split("/")[3]
+                return 200, bookings.get_reschedule(rid)
+            if path == "/api/reservation-requests/advance-all" and method == "POST":
+                return 200, bookings.advance_all_requests()
+
             if path == "/api/orders" and method == "POST":
                 body = self._read_json()
                 order_id = body.get("order_id")
@@ -163,8 +204,9 @@ def build_operator(store: OperatorStore, station_urls: Dict[str, str],
     configs = station_configs or {sid: {"id": sid, "base_url": url}
                                   for sid, url in station_urls.items()}
     reconciliation = ReconciliationEngine(store, clients, configs)
+    bookings = BookingEngine(store, clients, configs)
     ctx = OperatorContext(store=store, engine=engine, station_configs=configs,
-                          reconciliation=reconciliation)
+                          reconciliation=reconciliation, bookings=bookings)
     handler_cls = make_operator_handler(ctx)
     httpd = ThreadingHTTPServer((host, port), handler_cls)
     httpd.daemon_threads = True

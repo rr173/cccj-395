@@ -18,12 +18,19 @@ cd em-batch-transfer
 # 注入“响应丢失”、杀进程重启，最后逐项核对账目（约 30~60 秒）
 ./run_demo.sh
 
-# 全部可复跑测试：站端 11 项 + 运营员 10 项 + CLI 3 项 + 对账 13 项 + 子进程端到端演示 1 项（共 38 项）
+# 全部可复跑测试：站端 11 项 + 运营员 10 项 + CLI 3 项 + 对账 13 项 + 子进程端到端演示 1 项
+# （原调拨体系共 38 项）+ 电镜预约/跨站改签/核销 25 项（tests/test_reservations.py）= 共 63 项
 ./run_tests.sh
 ```
 
 `run_demo.sh` 成功时最后一行为 `DEMO_RESULT=PASS`，并打印 `通过 73 项，失败 0 项`；
-`run_tests.sh` 全部用例 `OK`。演示每次重建 `data/demo/`，可反复重跑，结果确定。
+`run_tests.sh` 全部用例 `OK`（含预约体系 25 项：真实 HTTP + 真实 SQLite + 丢响应/重启/并发竞态）。
+演示每次重建 `data/demo/`，可反复重跑，结果确定。
+
+> **新增预约体系**：在原调拨服务中实现了“带时区整分钟时段预约 + 跨站改签 + 站端离线核销”，
+> 接口、协议与测试见下文 **第 4.4 节** 与 `tests/test_reservations.py`（24 个用例）。
+> 原有实验登记（`POST /api/experiments`）与调拨四动作入口完全不变；预约核销成功时
+> 写入的就是现有 `experiments` 台账与对账流水。
 
 ---
 
@@ -43,15 +50,17 @@ em-batch-transfer/
 │   ├── station_server.py     # 站端 HTTP 服务（每站一个进程/一个 DB）+ 故障注入
 │   ├── operator_store.py     # 运营员 SQLite 订单库（整单与每站阶段持久化）
 │   ├── operator_engine.py    # 整单状态机：承诺→获准→兑现 / 撤销补偿 / 拒发补偿
-│   ├── operator_server.py     # 运营员 HTTP 服务
+│   ├── booking_engine.py     # 预约受理 + 跨站改签状态机（锁定→交出资格→新确认/补偿释放）
+│   ├── operator_server.py     # 运营员 HTTP 服务（调拨 + 预约/改签/查询）
 │   ├── reconciliation.py      # 联盟对账：发起/续办/查询、因果核对、三类在途、恒等式
-│   └── ctl.py                # 命令行参考客户端
+│   └── ctl.py                # 命令行参考客户端（含 booking-/reschedule-/station-verify）
 ├── demo/demo.py              # 可复跑剧情演示（真实子进程、丢响应、重启、对账）
 ├── tests/                    # unittest 接口/端到端测试（真实 HTTP + 真实 SQLite）
 │   ├── _util.py              # 临时目录起停真实服务、重启夹具
 │   ├── test_station.py       # 站端 11 个用例
 │   ├── test_operator.py      # 编排与端到端 10 个用例
 │   ├── test_reconciliation.py # 联盟对账 13 个用例
+│   ├── test_reservations.py  # 预约/跨站改签/核销 25 个用例（含并发竞态/重启/丢响应）
 │   ├── test_cli.py           # ctl 命令行 3 个冒烟用例
 │   └── test_demo_subprocess.py # 把 demo.py 当子进程完整复跑
 └── scripts/
@@ -254,6 +263,156 @@ curl -s http://127.0.0.1:8200/api/reconciliations/R-2026-01
 python3 -m emalliance.ctl reconcile-start --operator http://127.0.0.1:8200 --id R-2026-02
 ```
 
+### 4.4 电镜预约、跨站改签与站端核销（本次新增）
+
+在原调拨服务内新增了一条完整的“时段预约”业务线，复用同一套 HTTP/SQLite/幂等/故障注入设施，
+**不改变**原有实验登记与调拨入口。每站一台电镜；运营端受理预约/改签/查询，
+站端值班员凭确认凭据在本站核销（运营端不可达也可核销）。
+
+#### 4.4.1 时段与占用口径
+
+- 时间一律为**带时区偏移的 ISO 8601 整分钟**（秒/微秒为 0，如 `2027-03-15T09:00+08:00`
+  或 `2027-03-15T01:00:00Z`）；服务端归一化为绝对 epoch 分钟比较，跨时区同一时刻等价。
+- 区间语义 **含起点、不含终点** `[start_min, end_min)`；`[09:00,10:00)` 与 `[10:00,11:00)`
+  首尾相接，**不冲突**。
+- 站端预约行状态：`HOLDING`（改签目标锁定）/ `BOOKED`（有效预约+当前凭据）/
+  `SURRENDERED`（原站已交出资格的墓碑，时段已释放）/ `VERIFIED`（已核销）/ `RELEASED`（锁定补偿释放）。
+- 占用日历的状态为 `BOOKED / HOLDING / VERIFIED`：**已核销时段仍算占用，不能重叠再卖**；
+  `SURRENDERED / RELEASED` 不再占用，原时段可重新预约。
+- 建约与锁定**不扣分钟**；核销成功时才在本站按预约时长扣减 `available`、增加 `registered`，
+  并写入与 `POST /api/experiments` 完全相同的 `experiments / ledger / station_journal`，
+  因此 `GET /api/experiments`、`GET /api/account` 与联盟对账单都能查到这笔实验登记并对账。
+
+#### 4.4.2 凭据与请求号
+
+- 成功预约返回**预约号** `reservation_id`（运营员生成，形如 `R-3F9A...`）、站点、时段与
+  **该次确认凭据** `confirmation.token`（形如 `conf_...`）与 `confirmation.version`（首版为 1）。
+- 每个预约任意时刻至多一个有效确认：改签成功后目标站签发新版本凭据（version 单调 +1），
+  原站凭据在“交出资格”事务中立即置空失效；改回原站时复用该站历史预约行并替换为最新凭据，
+  旧凭据（含更早版本）一律 `CONFIRMATION_INVALID`。
+- 三类操作各自由客户端提供 `request_id` 作为幂等键：
+  - 预约：`POST /api/bookings` 的 `request_id`（运营端）；
+  - 改签：`POST /api/reschedules` 的 `request_id`（运营端，同时作为各站动作的幂等键）；
+  - 核销：`POST /api/reservations/<rid>/verify` 的 `request_id`（站端，离线重试也靠它）。
+- 同号同参重试返回**原办理结果**（成功响应/原失败码）；同号异参返回
+  `409 REQUEST_CONTENT_CONFLICT`。站端另有 `station_requests(op, request_id)` 表保存
+  每个动作的原响应/原错误，响应丢失后重试不重签凭据、不重复扣账。
+
+#### 4.4.3 跨站改签协议与竞态裁决
+
+改签请求指定 `reservation_id`、当前 `confirmation`、`target_station` 与**等长**新时段
+（时长必须等于原预约，且目标站必须不同于当前站）。运营端持久化改签请求与阶段，状态机为：
+
+```
+CREATED
+  │ ① 目标站 hold：创建 HOLDING 行并占用目标时段（等待期间别人不可约）
+  ├─ 目标 SLOT_CONFLICT ───────────────────────▶ FAILED(SLOT_CONFLICT)，原预约未触碰
+  ▼
+TARGET_HELD
+  │ ② 原站 surrender(原确认)：与“站端核销”在同一 SQLite 事务内按状态+凭据裁决
+  ├─ 原站已 VERIFIED（核销先成功）─┐
+  ├─ 原确认不匹配（CONFIRMATION_INVALID）─┤
+  │                              ▼
+  │                    RELEASING_TARGET ③ release-hold 幂等释放目标锁定
+  │                              └──────────────▶ FAILED（RESCHEDULE_VERIFIED_FIRST /
+  │                                                CONFIRMATION_INVALID），目标时段可再约
+  ├─ 链路异常/响应丢失/5xx ── 停留当前阶段，PENDING，同号 advance/重发收敛（站端幂等）
+  ▼ surrender 成功（同一刻旧凭据失效、原时段释放）
+SURRENDERED
+  │ ④ 目标站 activate(version+1)：HOLDING → BOOKED，签发新确认（重试返回同一凭据）
+  ├─ 链路异常 ── PENDING 重试
+  ▼
+DONE = SUCCEEDED：运营镜像切到目标站/新时段/新确认；原时段已可重新预约
+```
+
+关键竞态保证：
+
+- **核销 vs 交出资格**：站端 `verify` 与 `surrender` 都在 `threading.RLock` 串行化的
+  `BEGIN IMMEDIATE` 事务内检查“状态==BOOKED 且凭据常量时间相等”后原子翻转。
+  核销先赢 → 原行 `VERIFIED` 并已扣账/写实验，surrender 返回 `RESERVATION_ALREADY_VERIFIED`，
+  运营端释放目标锁定，改签终态 `RESCHEDULE_VERIFIED_FIRST`；交出先赢 → 原行 `SURRENDERED`、
+  旧 token 立即置空，随后的核销得到 `CONFIRMATION_INVALID`。同一预约因此**最多成功核销一次**。
+- **时段不超卖**：所有建约/锁定/激活复用同一套“占用状态区间重叠检查”，在同一写事务内完成；
+  并发预约/改签/核销/其它预约由站端锁 + SQLite 写锁串行，重叠请求只有一个成功。
+- **等待期锁定**：目标时段在 `HOLDING` 阶段即参与重叠判断，改签等待原站期间无法被别人购买；
+  失败补偿的 `release-hold` 幂等，释放后立即可约。
+- **断联/重启**：运营端预约/改签请求行与阶段落 SQLite；任何一步 TransportError/响应丢失都只置
+  `PENDING`（HTTP 202 + 等待快照），`GET /api/bookings/<rid>`、`GET /api/reschedules/<req>`
+  可查等待状态，`POST .../advance` 或重发同号请求继续；运营员、各站可独立重启（库文件不变），
+  凭原请求号收敛。`GET /api/reservations/<rid>` 每次向当前站同步权威状态，离线核销后重启运营员
+  也能查到 `VERIFIED` 与实验编号；站不可达时返回最近镜像并标注 `sync.synced=false`。
+
+#### 4.4.4 运营端接口（`http://127.0.0.1:8200`）
+
+| 方法与路径 | 请求体 / 说明 |
+|---|---|
+| `POST /api/bookings` | `{"request_id":"BK-1","station_id":"S1","start":"2027-03-15T09:00+08:00","end":"2027-03-15T10:00+08:00"}`；成功 201 返回预约快照（顶层含 `reservation_id/station_id/slot/confirmation/confirmation_token`）；同号重试 200 `duplicate:true`；未明 202 `status:PENDING`；冲突 409 `SLOT_CONFLICT`；同号异参 409 `REQUEST_CONTENT_CONFLICT`。`POST /api/reservations` 为等价 RESTful 别名 |
+| `GET /api/bookings/<request_id>` | 预约请求状态：`PENDING/SUCCEEDED/FAILED`、阶段、`result`（原办理结果）、`error` |
+| `POST /api/bookings/<request_id>/advance` | 凭原请求号再驱动一次（重启/恢复后续办），返回最新快照 |
+| `GET /api/reservations` | 全部预约镜像列表 |
+| `GET /api/reservations/<reservation_id>` | 预约详情：时段、当前 `confirmation`、`state`、`verification`、`sync`（向站端同步结果）、`pending_reschedule/latest_reschedule` |
+| `POST /api/reschedules` | `{"request_id":"RS-1","reservation_id":"R-...","confirmation":"conf_...","target_station":"S2","start":"...","end":"..."}`；成功 200 `SUCCEEDED` 且顶层带新 `confirmation_token`；等待 202；目标冲突 409 `SLOT_CONFLICT`；核销先赢 409 `RESCHEDULE_VERIFIED_FIRST`；凭据错 409 `CONFIRMATION_INVALID`；同站/不等长 400；已有在途改签 409 `RESCHEDULE_IN_PROGRESS` |
+| `GET /api/reschedules/<request_id>` | 改签请求状态/阶段/原结果/错误 |
+| `POST /api/reschedules/<request_id>/advance` | 驱动改签状态机推进一次（补偿释放/重试等） |
+| `POST /api/reschedules/advance-all` | 推进所有 PENDING 改签 |
+| `POST /api/reservation-requests/advance-all` | 同时推进所有 PENDING 预约与改签 |
+
+#### 4.4.5 站端接口（每个站一个 base_url，值班员/运营员调用）
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /api/reservations/create` | 运营员建约：`{"request_id","reservation_id","start_min","end_min","tz"}`；201/幂等 200；冲突 `SLOT_CONFLICT` |
+| `POST /api/reservations/hold` | 改签目标锁定（HOLDING 占用时段），同参幂等；复用本站历史墓碑行（改回原站） |
+| `POST /api/reservations/<rid>/activate` | `{"request_id","confirmation_seq"}`；HOLDING→BOOKED 并签发新凭据；同号重放同一 token |
+| `POST /api/reservations/<rid>/surrender` | `{"request_id","confirmation"}`；原站交出资格；成功 `SURRENDERED` 且旧凭据失效；已核销 409 `RESERVATION_ALREADY_VERIFIED`；凭据不符 409 `CONFIRMATION_INVALID` |
+| `POST /api/reservations/<rid>/release-hold` | `{"request_id"}`；失败补偿释放锁定（幂等） |
+| `POST /api/reservations/<rid>/verify` | **值班员核销**：`{"request_id":"VR-1","confirmation":"conf_...","experiment_id":"EXP-001"}`；成功 201 返回 `state:VERIFIED`、扣账后的 `available_minutes/registered_minutes` 与 `experiment_id`；可用分钟不足 409 `INSUFFICIENT_MINUTES`；实验编号已被任何登记占用 409 `EXPERIMENT_ID_CONFLICT`；凭据无效/已失效 409 `CONFIRMATION_INVALID`；重复核销 409 `RESERVATION_ALREADY_VERIFIED`；同核销号异参 409 `REQUEST_CONTENT_CONFLICT`。业务失败时预约与凭据保持可用 |
+| `GET /api/reservations` / `GET /api/reservations/<rid>` | 本站预约列表 / 单预约权威状态（含当前凭据或核销结果）；无记录 404 `RESERVATION_NOT_AT_STATION` |
+
+故障注入同样适用于新路径，例如让 S1 的下一次 `surrender` 业务落库后丢响应：
+
+```bash
+curl -s -X POST http://127.0.0.1:8101/__fault/control \
+  -H 'Content-Type: application/json' -d '{"drop_next":1,"match":"surrender"}'
+```
+
+#### 4.4.6 端到端 curl / CLI 示例
+
+```bash
+# 1) 运营端预约 S1 明天 09:00-10:00（+08:00），记下预约号与凭据
+curl -s -X POST http://127.0.0.1:8200/api/bookings -H 'Content-Type: application/json' \
+  -d '{"request_id":"BK-001","station_id":"S1","start":"2027-03-15T09:00+08:00","end":"2027-03-15T10:00+08:00"}'
+# -> {"status":"SUCCEEDED","reservation_id":"R-....","confirmation_token":"conf_....", ...}
+
+# 2) 凭原请求号重试：同一预约号、同一凭据
+curl -s -X POST http://127.0.0.1:8200/api/bookings -H 'Content-Type: application/json' \
+  -d '{"request_id":"BK-001","station_id":"S1","start":"2027-03-15T09:00+08:00","end":"2027-03-15T10:00+08:00"}'
+
+# 3) 改签 S1 -> S2 的等长时段（用第 1 步的当前凭据）
+curl -s -X POST http://127.0.0.1:8200/api/reschedules -H 'Content-Type: application/json' \
+  -d '{"request_id":"RS-001","reservation_id":"R-....","confirmation":"conf_OLD",
+       "target_station":"S2","start":"2027-03-16T09:00+08:00","end":"2027-03-16T10:00+08:00"}'
+# 成功 -> 新 confirmation_token；若断联返回 202 PENDING：
+curl -s http://127.0.0.1:8200/api/reschedules/RS-001
+curl -s -X POST http://127.0.0.1:8200/api/reschedules/RS-001/advance
+
+# 4) 站端值班员在 S2 核销（运营端不可达时直接打 8102 也一样）
+curl -s -X POST http://127.0.0.1:8102/api/reservations/R-..../verify \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id":"VR-001","confirmation":"conf_NEW","experiment_id":"EXP-2027-001"}'
+curl -s http://127.0.0.1:8102/api/experiments        # 现有台账中可查这笔实验登记
+curl -s http://127.0.0.1:8200/api/reservations/R-.... # 运营查询同步到 VERIFIED
+
+# CLI 等价命令
+python3 -m emalliance.ctl booking-create --operator http://127.0.0.1:8200 \
+  --request-id BK-CLI --station S1 --start 2027-03-15T09:00+08:00 --end 2027-03-15T10:00+08:00
+python3 -m emalliance.ctl reschedule-create --operator http://127.0.0.1:8200 \
+  --request-id RS-CLI --reservation-id R-.... --confirmation conf_OLD \
+  --target-station S2 --start 2027-03-16T09:00+08:00 --end 2027-03-16T10:00+08:00
+python3 -m emalliance.ctl station-verify --url http://127.0.0.1:8102 \
+  --reservation-id R-.... --request-id VR-CLI --confirmation conf_NEW --experiment-id EXP-CLI
+```
+
 ---
 
 ## 5. 手工运行（固定端口 + curl / CLI）
@@ -313,8 +472,20 @@ curl -s -X POST http://127.0.0.1:8200/api/advance-all
 
 ## 6. 测试与演示覆盖了什么
 
-`./run_tests.sh` 共 38 个用例（含 1 个把演示脚本作为子进程完整复跑的用例），
-全部使用真实 HTTP（127.0.0.1）与真实 SQLite，服务跑在后台线程或子进程中：
+`./run_tests.sh` 共 63 个用例（原调拨体系 38 个，含 1 个把演示脚本作为子进程完整复跑的用例；
+预约体系 25 个），全部使用真实 HTTP（127.0.0.1）与真实 SQLite，服务跑在后台线程或子进程中：
+
+- `tests/test_reservations.py`（25 项）：带时区整分钟/半开区间/相邻不冲突/时区等价/非法时间；
+  预约返回号-站-时段-凭据且建约不动分钟；请求号幂等与同号异参拒绝；已核销时段仍占用；
+  12 线程并发同段预约恰好一个成功、同请求号并发重复提交收敛为一单；
+  改签成功全链路（新确认版本、旧凭据失效、原时段释放、目标段防重）；目标冲突保留原预约并可核销；
+  等长/异站/在途单校验；**核销先赢 → `RESCHEDULE_VERIFIED_FIRST` + 目标释放可再约**；
+  **交出先赢 → 旧凭据即刻失效**；原站不可达时 HOLDING 仍挡住目标售卖、重启后续办；
+  surrender/activate/verify 三类响应丢失后同号重试得到同一凭据/同一结果；
+  **运营员重启**凭改签请求号续办；改回原站只认最新确认（三版凭据仅最新可用）；
+  **运营端停机时站端离线核销**、重启后查询同步 VERIFIED；不足分钟/实验号冲突失败且预约可用、
+  失败请求号重放、调拨净转入补分钟后核销成功；核销请求幂等与同一预约只核销一次；
+  预约核销实验进入现有台账与对账单且恒等式成立；CLI 预约/改签/核销/查询冒烟与 rc=2。
 
 - `tests/test_reconciliation.py`：对账结单覆盖全部参与方、恒等式成立；
   三类在途分钟（待裁决冻结、已决定未收回、已获准未入账）逐项核对；
@@ -393,9 +564,35 @@ curl -s -X POST http://127.0.0.1:8200/api/advance-all
 | 同号结单后查询得到同一份结果 | `close_reconciliation` 只写一次；后续查询/发起返回同一 `statement` |
 | HTTP 接口、运行说明、可复跑测试 | 本节接口、README、`tests/test_reconciliation.py` 13 项 + 演示对账剧情 |
 
+### 7.1 预约 / 跨站改签需求对照（本次新增）
+
+| 需求 | 实现 |
+|---|---|
+| 已有预约改到另一所学校，原预约保留到新时段有着落 | 改签先在目标站建 `HOLDING` 锁定（占用时段），再让原站交出资格，最后激活新确认；任一步失败都补偿或保留原状态 |
+| 运营端受理预约/改签/查询；站端值班员凭确认核销，运营端不可达也能本站核销 | 运营端 `/api/bookings|/api/reschedules|/api/reservations`；站端 `POST /api/reservations/<rid>/verify` 只依赖本站 SQLite，测试验证运营员停机时核销成功、重启后查询同步 |
+| 每站一台电镜；带时区整分钟；含起点不含终点 | `common.parse_slot` 归一化绝对 epoch 分钟并校验整分钟/时区；`intervals_overlap` 用 `a.start<b.end and b.start<a.end`；相邻不冲突、跨时区等价（测试覆盖） |
+| 同站同时段只容一个预约；已核销仍占用 | 站端 `reservations` 表 + 写事务内重叠检查，占用状态 `BOOKED/HOLDING/VERIFIED`；`VERIFIED` 行不释放（`test_verified_slot_still_occupies_calendar`） |
+| 成功给出预约号、站点、时段、该次确认凭据 | 运营员生成 `R-xxxxxxxx`；站端签发 `conf_...`；响应顶层与 `confirmation` 对象均返回 |
+| 改签指定原预约、当前确认、另一站等长时段 | 请求体三要素；校验目标站≠当前站（`RESCHEDULE_SAME_STATION`）、时长相等（`DURATION_MISMATCH`）、站点已知 |
+| 目标冲突则改签失败并保留原预约 | hold 阶段收到 `SLOT_CONFLICT` 即终态 FAILED，从未调用原站；测试随后用原凭据在原站核销成功 |
+| 原站未交出资格前可核销；核销先成功则改签失败、目标可再约 | verify/surrender 同事务状态守卫；surrender 遇 `VERIFIED` → 运营端补偿 release 目标 → `RESCHEDULE_VERIFIED_FIRST`；测试断言目标段立即可约 |
+| 原站交出后旧凭据即刻失效，目标最终给新确认，原时段可再约 | surrender 事务内置空 `active_token` 并置 `SURRENDERED`（占用谓词排除）；故障丢响应测试证明续办前旧 token 核销即被拒；activate 签发 version+1 新凭据 |
+| 目标时段在改签等待原站期间不能许给别人 | `HOLDING` 计入占用；原站停机导致 PENDING 时，第三方预约同段得到 `SLOT_CONFLICT` |
+| 每预约至多一个有效确认；改回原站只认最新确认 | 每次激活替换 token 并递增 version；旧站行 surrender 时清空；改回时复用墓碑行替换为最新 token；测试三版凭据仅最新可核销 |
+| 核销提交凭据 + 实验编号；成功扣预约时长并产生现有台账可查可对账的实验登记 | `verify_reservation` 同事务写 `experiments`/`account`/`ledger`/`station_journal(J_EXPERIMENT)`；`GET /api/experiments`、对账 statement 与 checkpoint 均可见 |
+| 可用分钟不足或实验编号被其他登记占用 → 核销失败且预约仍可用 | 事务内校验 `available>=duration` 与实验号 PK；失败回滚并落失败请求记录，预约仍 `BOOKED`、凭据有效；测试覆盖后经调拨补分钟/换实验号成功 |
+| 正常实验登记与调拨继续用原入口 | 未改 `POST /api/experiments` 与调拨四动作；原 38 项测试全绿；新增测试还用原调拨单 S2→S1 补分钟后完成核销 |
+| 任意并发下同一预约只核销一次、占用时段不被重叠再卖 | 站端 `RLock`+`BEGIN IMMEDIATE`+状态/凭据守卫；12 线程同段预约仅 1 成功；16 轮 surrender/verify 原子竞态 + 10 轮端到端改签/核销竞态断言互斥结局与单次核销 |
+| 预约/改签/核销凭请求号重试；同号异参拒绝 | 运营 `booking_requests/reschedule_requests` 与站端 `station_requests(op,request_id)` 三级幂等 + 内容指纹；全部有测试 |
+| 断联/结果未明可查等待状态；各服务独立重启后凭原请求号继续 | PENDING 快照 + `GET .../` + `/advance` + `advance-all`；故障注入丢响应、站端停机重启、运营员重启三类夹具测试 |
+| 已完成请求重试得原结果；查询可见同步后的当前确认或核销结果 | 终态请求重放存储结果（含同一 token）；`GET /api/reservations/<rid>` 实时同步当前站 |
+| HTTP 接口、运行说明、可复跑测试 | 第 4.4 节接口与 curl/CLI 示例、本 README、`tests/test_reservations.py` 25 项（`./run_tests.sh` 一键全跑 63 项） |
+
 ## 8. 实现假设与边界
 
-- 服务仅记账，不接设备、不排预约；分钟为整数，单位“分钟”。
+- 服务仅记账与排时段，不直接控制电镜设备；预约/核销是联盟内小规模部署的业务台账，
+  分钟为整数、时间为带时区整分钟；确认凭据以随机不透明令牌形式保存在各站 SQLite
+  （与实验编号/订单号同库），生产部署应在反向代理/防火墙层限制 `/__fault/*` 与管理端口。
 - 同一运营员进程内对同一订单串行推进（进程内锁）；本系统部署形态为**单运营员 + 多站服务**，
   站端与运营员均用 SQLite/WAL，适合演示与小规模联盟；状态转换全部先落库再发 HTTP，
   因此进程崩溃后用 `advance`/`advance-all` 即可收敛。
