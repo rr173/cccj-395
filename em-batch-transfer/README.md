@@ -19,7 +19,8 @@ cd em-batch-transfer
 ./run_demo.sh
 
 # 全部可复跑测试：站端 11 项 + 运营员 10 项 + CLI 3 项 + 对账 13 项 + 子进程端到端演示 1 项
-# （原调拨体系共 38 项）+ 电镜预约/跨站改签/核销 25 项（tests/test_reservations.py）= 共 63 项
+# （原调拨体系共 38 项）+ 电镜预约/跨站改签/核销 25 项（tests/test_reservations.py）
+# + 可追溯电镜结果包 29 项（tests/test_packages.py）+ 结果包子进程演示 1 项 = 共 93 项
 ./run_tests.sh
 ```
 
@@ -51,9 +52,11 @@ em-batch-transfer/
 │   ├── operator_store.py     # 运营员 SQLite 订单库（整单与每站阶段持久化）
 │   ├── operator_engine.py    # 整单状态机：承诺→获准→兑现 / 撤销补偿 / 拒发补偿
 │   ├── booking_engine.py     # 预约受理 + 跨站改签状态机（锁定→交出资格→新确认/补偿释放）
-│   ├── operator_server.py     # 运营员 HTTP 服务（调拨 + 预约/改签/查询）
+│   ├── operator_server.py     # 运营员 HTTP 服务（调拨 + 预约/改签/查询 + 结果包）
+│   ├── package_store.py       # 结果包 SQLite 台账（清单固定/撤回永久/审计，共用 operator.db）
+│   ├── package_engine.py      # 结果包求值：引用闭包、去重、撤回传递、断联等待
 │   ├── reconciliation.py      # 联盟对账：发起/续办/查询、因果核对、三类在途、恒等式
-│   └── ctl.py                # 命令行参考客户端（含 booking-/reschedule-/station-verify）
+│   └── ctl.py                # 命令行参考客户端（含 booking-/reschedule-/station-verify 与结果包命令）
 ├── demo/demo.py              # 可复跑剧情演示（真实子进程、丢响应、重启、对账）
 ├── tests/                    # unittest 接口/端到端测试（真实 HTTP + 真实 SQLite）
 │   ├── _util.py              # 临时目录起停真实服务、重启夹具
@@ -61,6 +64,7 @@ em-batch-transfer/
 │   ├── test_operator.py      # 编排与端到端 10 个用例
 │   ├── test_reconciliation.py # 联盟对账 13 个用例
 │   ├── test_reservations.py  # 预约/跨站改签/核销 25 个用例（含并发竞态/重启/丢响应）
+│   ├── test_packages.py      # 结果包发布/领取/撤回 25 个用例（含断联/双端重启/撤回传递）
 │   ├── test_cli.py           # ctl 命令行 3 个冒烟用例
 │   └── test_demo_subprocess.py # 把 demo.py 当子进程完整复跑
 └── scripts/
@@ -415,6 +419,123 @@ python3 -m emalliance.ctl station-verify --url http://127.0.0.1:8102 \
 
 ---
 
+## 4.5 可追溯电镜结果包：发布、领取与撤回（本次新增）
+
+联合研究团队从各高校实验站领取**可追溯的电镜结果包**。某次校准发现问题时，
+已经引用相关结果的其它团队也要停止从联盟服务领取受影响的包。该业务线复用同一套
+HTTP/SQLite/幂等设施，**不改变**原有调拨、预约与实验登记入口。
+
+### 4.5.1 领域模型与状态
+
+**站端（每个站独立 SQLite，运营端断联仍可办理）**
+
+- 校准 `calibrations`：`PENDING`（待确认）→ `CONFIRMED`（确认通过）；
+  `WITHDRAWN` 为永久终态。同一校准可覆盖多个实验。
+- 结果版本 `results`：以 **(本站已登记实验编号, 版本号)** 为主键，每个版本固定
+  一份小型 JSON 内容和一个本站校准编号；`REGISTERED` → `WITHDRAWN`（永久）。
+  已有版本内容**不能被替换**，更正结果只能登记新版本。普通实验登记与预约核销产生的
+  实验都可关联结果，过去登记的实验也可补录。
+- 站端只在结果登记时校验“实验与校准均已在本站存在”；**不要求校准确认**，
+  确认通过后关联结果才有资格被运营端发布。
+- 追加式审计 `result_audit`：校准/结果的每次登记、确认、撤回都留痕。
+
+**运营端（与调拨共用 operator.db，独立表）**
+
+- 结果包 `result_packages`：以发布编号 `package_id` 为幂等键，
+  `PUBLISHED` / `WITHDRAWN`。第一次受理即把清单（含条目顺序）与指纹落库固定，
+  同号提交不同清单一律 `409 PACKAGE_MANIFEST_CONFLICT`；撤回不删行，
+  已发布或已撤回的包仍可查询原清单。
+- 发布包**不缓存任何站端内容**：每次发布/领取都沿引用闭包实时向涉及站点求值。
+
+一次办理对整套来源的结论（**响应只给状态和原因**），优先级从高到低：
+
+| 状态 | 触发条件 | HTTP |
+|---|---|---|
+| `ERROR` | 引用不存在的结果版本/包、引用未发布成功的包、包环、未知站点 | 422（明确报错，不是等待） |
+| `UNAVAILABLE` | 包被运营撤回、结果版本被撤回、其引用校准被撤回（影响沿引用传递） | 200 状态信封 |
+| `WAITING` | 校准仍待确认，或断联/超时等原因无法确认所需状态 | 200 状态信封 |
+| `DELIVERED` | 全套来源在本次办理期间确实同时有效 | 200，领取时附去重后内容 |
+
+### 4.5.2 引用、去重与撤回传递
+
+- 清单条目两类：明确来源 `{"type":"result","station_id","experiment_id","version"}`
+  与包间引用 `{"type":"package","package_id"}`；清单必须非空。
+- 求值先沿包间引用展开**传递闭包**，再把全部原始结果引用按站点分组，
+  **每站一次**批量只读调用（只联系包实际涉及的站点），因此“本次办理期间
+  同时有效”取自各站同一批快照。
+- 同一原始版本（同站/同实验/同版本）经多条引用路径进入时**只交付一份**，
+  但 `GET /api/packages/<id>/references` 仍完整给出包间边、闭包与去重后来源。
+- 撤回一个包、一个原始结果版本，或该版本引用的校准，都会让依赖它的包
+  `UNAVAILABLE` 并沿引用逐级传递；其它来源完整、仍然有效的包照常交付。
+- 断联期间无法确认状态一律 `WAITING`，绝不当作撤回或不存在；恢复后凭原编号、
+  原清单重试即可。撤回是永久的：重试历史发布不能恢复已撤回的结果或包，
+  也绕不过领取校验。
+
+### 4.5.3 站端接口（每个站一个 base_url）
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /api/calibrations` | 登记校准 `{"calibration_id","note"?}`，初始 `PENDING`；同号重试幂等 200/新登记 201 |
+| `POST /api/calibrations/<cid>/confirm` | 确认通过；重复确认幂等；已撤回 `409 CALIBRATION_WITHDRAWN`；不存在 404 |
+| `POST /api/calibrations/<cid>/withdraw` | **整批撤回校准**：校准与其关联的全部结果版本一并永久撤回，返回 `withdrawn_results[]` |
+| `GET /api/calibrations` / `GET /api/calibrations/<cid>` | 列表 / 单个校准 |
+| `POST /api/results` | 登记结果 `{"experiment_id","version","content","calibration_id"}`；实验或校准不存在 404；同 (实验,版本) 重复登记 `409 RESULT_VERSION_EXISTS`（内容不可替换） |
+| `POST /api/results/<experiment_id>/<version>/withdraw` | 值班员撤回单个结果版本（永久，幂等） |
+| `GET /api/results` / `GET /api/results/<experiment_id>/<version>` | 列表 / 单个结果（含 content、校准号、状态） |
+| `POST /api/results/resolve` | 运营端批量求值 `{"refs":[{"experiment_id","version"}...]}`，一次只读事务返回每条的 `valid/pending/result_withdrawn/calibration_withdrawn/not_found` 与内容 |
+| `GET /api/results/audit` | 本站校准/结果追加式审计 |
+
+### 4.5.4 运营端接口（`http://127.0.0.1:8200`）
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /api/packages` | 发布：`{"package_id","manifest":[...]}`；返回 `DELIVERED/WAITING/UNAVAILABLE` 状态信封；来源问题 `422 MANIFEST_SOURCE_ERROR`；同号异清单 `409 PACKAGE_MANIFEST_CONFLICT`；同号同清单重试沿用原编号 |
+| `GET /api/packages/<id>/contents` | 研究团队领取：实时重算；仅**已发布成功**的包在 `DELIVERED` 时附去重后的 `contents[]`（每份带 station/experiment/version/calibration 与 content），其余状态 `contents` 为空。受理过但从未发布成功的包，GET 不隐式发布：来源未齐按 WAITING/UNAVAILABLE/422 返回，来源已齐也返回 WAITING 并要求用原编号原清单重试发布 |
+| `POST /api/packages/<id>/withdraw` | 运营员永久撤回 `{"reason"?}`；幂等；撤回后领取恒为 `UNAVAILABLE` |
+| `GET /api/packages/<id>` | 查发布包（已撤回也返回，原清单固定可查） |
+| `GET /api/packages/<id>/references` | 直接清单、传递闭包 `package_closure`、包间边 `package_edges`、去重后 `result_sources` |
+| `GET /api/packages` / `GET /api/packages/audit` / `GET /api/packages/<id>/audit` | 列表与运营端审计 |
+| 未知包 `GET .../contents` | `404 PACKAGE_NOT_FOUND` |
+
+### 4.5.5 curl / CLI 示例
+
+```bash
+# 站端：实验（普通登记或预约核销均可）→ 校准 → 结果版本
+curl -s -X POST http://127.0.0.1:8101/api/experiments -H 'Content-Type: application/json' \
+  -d '{"experiment_id":"EXP-1","minutes":60}'
+python3 -m emalliance.ctl calibration-register --url http://127.0.0.1:8101 --id CAL-1
+python3 -m emalliance.ctl calibration-confirm  --url http://127.0.0.1:8101 --id CAL-1
+python3 -m emalliance.ctl result-register --url http://127.0.0.1:8101 \
+  --experiment-id EXP-1 --version v1 --calibration-id CAL-1 --content '{"mag":"200k"}'
+
+# 运营端发布（明确来源 + 包间引用），然后领取
+python3 -m emalliance.ctl package-publish --operator http://127.0.0.1:8200 --id PKG-1 \
+  --manifest '[{"type":"result","station_id":"S1","experiment_id":"EXP-1","version":"v1"}]'
+python3 -m emalliance.ctl package-fetch --operator http://127.0.0.1:8200 --id PKG-1
+
+# 撤回：站端单版本 / 整批校准；运营端撤回包
+python3 -m emalliance.ctl result-withdraw      --url http://127.0.0.1:8101 \
+  --experiment-id EXP-1 --version v1
+python3 -m emalliance.ctl calibration-withdraw --url http://127.0.0.1:8101 --id CAL-1
+python3 -m emalliance.ctl package-withdraw --operator http://127.0.0.1:8200 --id PKG-1
+python3 -m emalliance.ctl package-references --operator http://127.0.0.1:8200 --id PKG-1
+```
+
+### 4.5.6 测试与演示
+
+- `tests/test_packages.py`（29 项，真实 HTTP + 真实 SQLite + 线程内服务重启）：
+  校准生命周期与永久撤回、结果内容不可替换与新版本更正、历史/核销实验补录、
+  整批校准联动撤回、站端无运营端自治与重启持久化、`resolve_refs` 五态分类；
+  发布三态、非空清单校验、第一次受理固定清单与同号异清单拒绝、待确认→等待→确认后
+  原编号重试、不存在来源/未发布包 422、三级引用闭包、多路径去重与引用边、
+  结果/校准/运营撤回的传递与永久性、断联等待与恢复重试、运营端重启规则不变、
+  只联系涉及站点、每次领取实时重算。
+- `demo/demo_packages.py`（19 项断言，真实独立子进程 + 断联 + 双端重启）：
+  `python3 demo/demo_packages.py`，成功打印 `DEMO_RESULT=PASS`；
+  已纳入 `./run_demo.sh` 与 `tests/test_demo_subprocess.py`。
+
+---
+
 ## 5. 手工运行（固定端口 + curl / CLI）
 
 ```bash
@@ -472,8 +593,9 @@ curl -s -X POST http://127.0.0.1:8200/api/advance-all
 
 ## 6. 测试与演示覆盖了什么
 
-`./run_tests.sh` 共 63 个用例（原调拨体系 38 个，含 1 个把演示脚本作为子进程完整复跑的用例；
-预约体系 25 个），全部使用真实 HTTP（127.0.0.1）与真实 SQLite，服务跑在后台线程或子进程中：
+`./run_tests.sh` 共 93 个用例（原调拨体系 38 个，含 1 个把演示脚本作为子进程完整复跑的用例；
+预约体系 25 个；可追溯结果包 29 个 + 结果包子进程演示 1 个），全部使用真实 HTTP（127.0.0.1）
+与真实 SQLite，服务跑在后台线程或子进程中：
 
 - `tests/test_reservations.py`（25 项）：带时区整分钟/半开区间/相邻不冲突/时区等价/非法时间；
   预约返回号-站-时段-凭据且建约不动分钟；请求号幂等与同号异参拒绝；已核销时段仍占用；
@@ -505,8 +627,14 @@ curl -s -X POST http://127.0.0.1:8200/api/advance-all
   `advance-all` 多单 reconcile。
 - `tests/test_cli.py`：直接调用 `emalliance.ctl` 验证命令行参考客户端的建单/推进/查询/撤销，
   以及业务错误返回码 2、链路不确定返回码 3。
-- `tests/test_demo_subprocess.py`：以子进程运行 `demo/demo.py --ephemeral`，
-  要求退出码 0、`DEMO_RESULT=PASS` 且输出包含全部关键剧情标记。
+- `tests/test_packages.py`（29 项）：校准 PENDING/CONFIRMED/WITHDRAWN 生命周期与永久不可恢复；
+  结果版本内容不可替换、更正走新版本；历史/核销实验补录；整批校准联动撤回多实验结果；
+  站端无运营端自治与重启持久化；`resolve_refs` 五态分类；发布 DELIVERED/WAITING/UNAVAILABLE/
+  422 四结论；非空清单与未知站校验；第一次受理固定清单、同号异清单拒绝、同号同清单幂等；
+  三级引用闭包、多路径去重只交付一份且引用边可查；结果/校准/运营三类撤回的逐级传递与永久性；
+  断联 WAITING 与恢复重试、运营端重启规则不变、只联系涉及站点、每次领取实时重算。
+- `tests/test_demo_subprocess.py`：以子进程运行 `demo/demo.py --ephemeral` 与
+  `demo/demo_packages.py`，要求退出码 0、`DEMO_RESULT=PASS` 且输出包含全部关键剧情标记。
 
 `demo/demo.py` 的固定剧情与**预期终账**（三站初始 1000/500/300）：
 
@@ -587,6 +715,31 @@ curl -s -X POST http://127.0.0.1:8200/api/advance-all
 | 断联/结果未明可查等待状态；各服务独立重启后凭原请求号继续 | PENDING 快照 + `GET .../` + `/advance` + `advance-all`；故障注入丢响应、站端停机重启、运营员重启三类夹具测试 |
 | 已完成请求重试得原结果；查询可见同步后的当前确认或核销结果 | 终态请求重放存储结果（含同一 token）；`GET /api/reservations/<rid>` 实时同步当前站 |
 | HTTP 接口、运行说明、可复跑测试 | 第 4.4 节接口与 curl/CLI 示例、本 README、`tests/test_reservations.py` 25 项（`./run_tests.sh` 一键全跑 63 项） |
+
+### 7.2 可追溯电镜结果包需求对照（本次新增）
+
+| 需求 | 实现 |
+|---|---|
+| 站端以本站已登记实验编号+版本号登记，每版本固定一份小型 JSON 和一个本站校准编号 | `results` 表主键 (experiment_id, version)，`content_json` 落库后无更新接口；登记即校验实验、校准均在本站存在 |
+| 校准可先登记为待确认，确认通过后关联结果才有资格发布 | `calibrations` PENDING→CONFIRMED；结果可在待确认时先登记，运营端求值把待确认判为 `WAITING`，确认后原编号重试即 `DELIVERED` |
+| 同一校准覆盖多个实验；值班员可撤回单版本，也可撤回整批校准，撤回永久 | `results.calibration_id` 索引；`withdraw_result` 单版本撤回；`withdraw_calibration_batch` 同事务联动撤回全部关联结果与校准，终态 WITHDRAWN 不可恢复 |
+| 运营端断联时站端仍能办理校准与结果 | 站端校准/结果/审计全部只依赖本站 SQLite；测试与演示在运营端停机/重启下完成站端办理并经重启校验持久化 |
+| 更正用新版本登记，已有版本内容不能被替换 | 重复登记同 (实验,版本) 返回 `409 RESULT_VERSION_EXISTS`，原内容原样保留；新版本独立登记 |
+| 普通登记与预约核销产生的实验都可关联，历史实验可补录 | 结果只认 `experiments` 表中的实验编号；预约核销写入同一 `experiments` 表（见 4.4），故两类实验等价可关联，无时间先后限制 |
+| 运营端以发布编号受理非空清单，第一次受理固定所列来源 | `result_packages.manifest_json/manifest_hash` 首次落库不可变；空/结构非法清单 400 |
+| 清单可引用明确站点+实验+版本，也可引用已发布结果包 | `normalize_manifest` 支持 `type=result/package` 两类条目；引用未发布/不存在的包 422 明确报错 |
+| 发布成功后凭编号获取各份结果内容及来源；同原始版本多路径只交付一份，仍可查包间引用 | 领取返回去重后的 `contents[]`（按 站/实验/版本 去重，每份含完整来源与校准号）；`/references` 给出闭包、包间边与去重来源 |
+| 运营员按编号永久撤回某个包 | `withdraw` 置 WITHDRAWN 不删行，幂等；撤回后领取恒 UNAVAILABLE，清单仍可查 |
+| 撤回包/原始版本/该版本校准都使依赖包停止交付，影响沿引用传递 | 求值展开引用闭包，撤回类问题（package/result/calibration withdrawn）任一出现即 UNAVAILABLE，三级链测试验证逐级传递 |
+| 其它来源完整、仍有效的包照常交付 | 求值按包独立判定；演示与测试断言受影响包 UNAVAILABLE 的同时，独立有效包 DELIVERED |
+| 发布和每次领取以本次办理期间确实同时有效的全套来源为依据 | 不缓存站端状态/内容；每次办理实时闭包求值，站端 `resolve_refs` 单一只读事务给同批快照；每次领取都重算 |
+| 校准待确认或断联无法确认状态返回等待；有依赖撤回返回不可用；引用不存在明确报错 | 结论优先级 ERROR(422) > UNAVAILABLE > WAITING > DELIVERED；TransportError 统一归为 WAITING，绝不含糊为撤回/不存在 |
+| 响应只给状态和原因 | 等待/不可用信封仅 `package_id/status/reason/problems/contents=[]`，失效期间不泄露内容 |
+| 发布重试沿用原编号和清单；已发布/已撤回包仍可查原清单 | 同号同清单幂等重试；同号异清单 409；GET 包信息对 WITHDRAWN 同样返回固定清单 |
+| 重试历史发布不能恢复已撤回结果或绕过领取校验 | 撤回为永久终态；发布重试对已撤回包直接 UNAVAILABLE，领取仍实时校验，无任何复活路径 |
+| 仅依赖包涉及的站点 | 求值按引用闭包收集 station_id 分组，每站一次批量调用；测试停掉未涉及的 S3 不影响交付 |
+| 各服务独立重启后仍按同一规则处理 | 状态全部落 SQLite/WAL；线程内重启夹具与真实子进程重启演示均验证撤回持久、清单固定、规则不变 |
+| HTTP 接口、可复跑测试及运行说明 | 第 4.5 节接口与 curl/CLI、`tests/test_packages.py` 25 项、`demo/demo_packages.py` 19 项断言、本 README |
 
 ## 8. 实现假设与边界
 

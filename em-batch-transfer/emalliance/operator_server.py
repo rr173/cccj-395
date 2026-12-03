@@ -15,18 +15,22 @@ from .common import ApiError
 from .booking_engine import BookingEngine
 from .operator_engine import OperatorEngine
 from .operator_store import OperatorStore
+from .package_engine import PackageEngine
+from .package_store import PackageStore
 from .reconciliation import ReconciliationEngine
 
 
 class OperatorContext:
     def __init__(self, store: OperatorStore, engine: OperatorEngine,
                  station_configs: Dict[str, Dict[str, Any]],
-                 reconciliation: Any = None, bookings: Any = None):
+                 reconciliation: Any = None, bookings: Any = None,
+                 packages: Any = None):
         self.store = store
         self.engine = engine
         self.station_configs = station_configs
         self.reconciliation = reconciliation
         self.bookings = bookings
+        self.packages = packages
 
 
 def make_operator_handler(ctx: OperatorContext):
@@ -190,6 +194,44 @@ def make_operator_handler(ctx: OperatorContext):
                     raise ApiError(404, "ORDER_NOT_FOUND", f"调拨单不存在：{oid}")
                 return 200, order
 
+            # ================= 可追溯电镜结果包：发布 / 领取 / 撤回 / 查询 =================
+            pkg = ctx.packages
+            if path == "/api/packages" and method == "POST":
+                body = self._read_json()
+                return 200, pkg.publish(body.get("package_id"), body.get("manifest"))
+            if path == "/api/packages" and method == "GET":
+                return 200, {"packages": pkg.store.list_packages()}
+            if path == "/api/packages/audit" and method == "GET":
+                return 200, {"audit": pkg.store.list_audit()}
+            if (re.fullmatch(r"/api/packages/[^/]+/contents", path) and
+                    method == "GET"):
+                pid = path.split("/")[3]
+                return 200, pkg.fetch(pid)
+            if (re.fullmatch(r"/api/packages/[^/]+/references", path) and
+                    method == "GET"):
+                pid = path.split("/")[3]
+                return 200, pkg.references(pid)
+            if (re.fullmatch(r"/api/packages/[^/]+/withdraw", path) and
+                    method == "POST"):
+                pid = path.split("/")[3]
+                body = self._read_json()
+                reason = body.get("reason", "")
+                if reason is not None and not isinstance(reason, str):
+                    raise ApiError(400, "BAD_REQUEST", "reason 必须是字符串")
+                return 200, pkg.withdraw(pid, reason or "")
+            if (re.fullmatch(r"/api/packages/[^/]+/audit", path) and
+                    method == "GET"):
+                pid = path.split("/")[3]
+                return 200, {"package_id": pid,
+                             "audit": pkg.store.list_audit(pid)}
+            if re.fullmatch(r"/api/packages/[^/]+", path) and method == "GET":
+                pid = path.split("/")[3]
+                row = pkg.store.get(pid)
+                if row is None:
+                    raise ApiError(404, "PACKAGE_NOT_FOUND",
+                                   f"发布编号 {pid} 从未受理")
+                return 200, row
+
             raise ApiError(404, "NOT_FOUND", f"未知路由：{method} {path}")
 
     OperatorHandler.ctx = ctx  # type: ignore[attr-defined]
@@ -205,11 +247,16 @@ def build_operator(store: OperatorStore, station_urls: Dict[str, str],
                                   for sid, url in station_urls.items()}
     reconciliation = ReconciliationEngine(store, clients, configs)
     bookings = BookingEngine(store, clients, configs)
+    # 结果包台账与调拨/预约共用同一个 operator.db（独立连接、独立表）
+    package_store = PackageStore(store.db_path)
+    packages = PackageEngine(package_store, clients)
     ctx = OperatorContext(store=store, engine=engine, station_configs=configs,
-                          reconciliation=reconciliation, bookings=bookings)
+                          reconciliation=reconciliation, bookings=bookings,
+                          packages=packages)
     handler_cls = make_operator_handler(ctx)
     httpd = ThreadingHTTPServer((host, port), handler_cls)
     httpd.daemon_threads = True
+    httpd.package_store = package_store  # type: ignore[attr-defined]
     return httpd, engine
 
 
@@ -250,6 +297,10 @@ def main(argv: Optional[list] = None) -> int:
     finally:
         httpd.shutdown()
         httpd.server_close()
+        # build_operator 内为结果包台账打开了同一 db 文件的独立连接
+        package_store = getattr(httpd, "package_store", None)
+        if package_store is not None:
+            package_store.close()
         store.close()
     return 0
 

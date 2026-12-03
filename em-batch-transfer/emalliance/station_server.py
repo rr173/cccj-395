@@ -30,7 +30,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from .common import (
-    ApiError, EXPERIMENT_ID_RE, ORDER_ID_RE, REQUEST_ID_RE, RESERVATION_ID_RE,
+    ApiError, CALIBRATION_ID_RE, EXPERIMENT_ID_RE, ORDER_ID_RE,
+    REQUEST_ID_RE, RESERVATION_ID_RE, VERSION_RE,
     require_id, require_positive_int,
 )
 from .station_store import StationStore
@@ -307,6 +308,95 @@ def make_station_handler(ctx: StationContext):
                                  "message": f"本站尚无调拨单 {order_id} 的任何记录",
                                  "details": {"order_id": order_id, "station_id": ctx.station_id}}
                 return 200, state
+
+            # ================= 可追溯电镜结果包：校准 / 结果版本 =================
+            if path == "/api/calibrations" and method == "POST":
+                body = self._read_json()
+                cid = require_id(body.get("calibration_id"), "calibration_id",
+                                 CALIBRATION_ID_RE)
+                note = body.get("note", "")
+                if note is not None and not isinstance(note, str):
+                    raise ApiError(400, "BAD_REQUEST", "note 必须是字符串")
+                result = store.register_calibration(cid, note or "")
+                return 200 if result.get("duplicate") else 201, result
+
+            if path == "/api/calibrations" and method == "GET":
+                return 200, {"station_id": ctx.station_id,
+                             "calibrations": store.list_calibrations()}
+
+            if re.fullmatch(r"^/api/calibrations/[^/]+/confirm$", path) and method == "POST":
+                cid = path.split("/")[3]
+                return 200, store.confirm_calibration(cid)
+
+            if re.fullmatch(r"^/api/calibrations/[^/]+/withdraw$", path) and method == "POST":
+                cid = path.split("/")[3]
+                return 200, store.withdraw_calibration_batch(cid)
+
+            if re.fullmatch(r"^/api/calibrations/[^/]+$", path) and method == "GET":
+                cid = path.rsplit("/", 1)[-1]
+                view = store.get_calibration(cid)
+                if view is None:
+                    return 404, {"error": "CALIBRATION_NOT_FOUND",
+                                 "message": f"本站尚无校准 {cid} 的记录",
+                                 "details": {"calibration_id": cid,
+                                             "station_id": ctx.station_id}}
+                return 200, view
+
+            if path == "/api/results" and method == "POST":
+                body = self._read_json()
+                exp_id = require_id(body.get("experiment_id"), "experiment_id",
+                                    EXPERIMENT_ID_RE)
+                version = require_id(body.get("version"), "version", VERSION_RE)
+                cid = require_id(body.get("calibration_id"), "calibration_id",
+                                 CALIBRATION_ID_RE)
+                if "content" not in body:
+                    raise ApiError(400, "BAD_REQUEST",
+                                   "content 不能为空：每个结果版本固定一份小型 JSON 内容")
+                return 201, store.register_result(exp_id, version, body["content"], cid)
+
+            if path == "/api/results" and method == "GET":
+                return 200, {"station_id": ctx.station_id,
+                             "results": store.list_results()}
+
+            if path == "/api/results/resolve" and method == "POST":
+                # 运营端批量求值：一次只读事务返回本批来源的当前权威状态
+                body = self._read_json()
+                raw_refs = body.get("refs")
+                if not isinstance(raw_refs, list) or not raw_refs:
+                    raise ApiError(400, "BAD_REQUEST", "refs 必须是非空数组")
+                refs = []
+                for i, ref in enumerate(raw_refs):
+                    if not isinstance(ref, dict):
+                        raise ApiError(400, "BAD_REQUEST", f"refs[{i}] 必须是对象")
+                    refs.append({
+                        "experiment_id": require_id(
+                            ref.get("experiment_id"), f"refs[{i}].experiment_id",
+                            EXPERIMENT_ID_RE),
+                        "version": require_id(
+                            ref.get("version"), f"refs[{i}].version", VERSION_RE),
+                    })
+                return 200, store.resolve_refs(refs)
+
+            if path == "/api/results/audit" and method == "GET":
+                return 200, {"station_id": ctx.station_id,
+                             "audit": store.list_result_audit()}
+
+            if re.fullmatch(r"^/api/results/[^/]+/[^/]+/withdraw$", path) and method == "POST":
+                # /api/results/<experiment_id>/<version>/withdraw
+                parts = [p for p in path.split("/") if p]
+                exp_id, version = parts[2], parts[3]
+                return 200, store.withdraw_result(exp_id, version)
+
+            if re.fullmatch(r"^/api/results/[^/]+/[^/]+$", path) and method == "GET":
+                parts = [p for p in path.split("/") if p]
+                exp_id, version = parts[2], parts[3]
+                view = store.get_result(exp_id, version)
+                if view is None:
+                    return 404, {"error": "RESULT_NOT_FOUND",
+                                 "message": f"本站尚无实验 {exp_id} 版本 {version} 的结果",
+                                 "details": {"experiment_id": exp_id, "version": version,
+                                             "station_id": ctx.station_id}}
+                return 200, view
 
             raise ApiError(404, "NOT_FOUND", f"未知路由：{method} {path}")
 

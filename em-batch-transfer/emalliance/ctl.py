@@ -12,6 +12,15 @@
   python3 -m emalliance.ctl reconcile-start  --operator http://127.0.0.1:8200 --id R-001
   python3 -m emalliance.ctl reconcile-resume --operator http://127.0.0.1:8200 --id R-001
   python3 -m emalliance.ctl reconcile-get    --operator http://127.0.0.1:8200 --id R-001
+
+可追溯电镜结果包：
+  python3 -m emalliance.ctl calibration-register --url http://127.0.0.1:8101 --id CAL-1
+  python3 -m emalliance.ctl calibration-confirm  --url http://127.0.0.1:8101 --id CAL-1
+  python3 -m emalliance.ctl result-register --url http://127.0.0.1:8101 \\
+      --experiment-id EXP-1 --version v1 --calibration-id CAL-1 --content '{"em":1}'
+  python3 -m emalliance.ctl package-publish --operator http://127.0.0.1:8200 --id PKG-1 \\
+      --manifest '[{"type":"result","station_id":"S1","experiment_id":"EXP-1","version":"v1"}]'
+  python3 -m emalliance.ctl package-fetch --operator http://127.0.0.1:8200 --id PKG-1
 """
 from __future__ import annotations
 
@@ -46,6 +55,16 @@ def _parse_rows(text: str) -> List[Dict[str, Any]]:
     if not rows:
         raise SystemExit("至少提供一行，例如 S1:S2:100")
     return rows
+
+
+def _parse_manifest(text: str) -> List[Dict[str, Any]]:
+    try:
+        manifest = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"--manifest 必须是合法 JSON：{e}")
+    if not isinstance(manifest, list) or not manifest:
+        raise SystemExit("--manifest 必须是非空数组")
+    return manifest
 
 
 def main(argv=None) -> int:
@@ -161,6 +180,84 @@ def main(argv=None) -> int:
     srl = sub.add_parser("station-reservations")
     srl.add_argument("--url", required=True)
 
+    # ---- 可追溯电镜结果包：站端校准 / 结果版本 ----
+    creg = sub.add_parser("calibration-register", help="站端登记校准（待确认）")
+    creg.add_argument("--url", required=True)
+    creg.add_argument("--id", required=True, help="校准编号")
+    creg.add_argument("--note", default="")
+
+    cconf = sub.add_parser("calibration-confirm", help="站端确认校准通过")
+    cconf.add_argument("--url", required=True)
+    cconf.add_argument("--id", required=True)
+
+    cget = sub.add_parser("calibration-get")
+    cget.add_argument("--url", required=True)
+    cget.add_argument("--id", required=True)
+
+    clist = sub.add_parser("calibration-list")
+    clist.add_argument("--url", required=True)
+
+    cwd = sub.add_parser("calibration-withdraw", help="站端整批撤回校准（永久）")
+    cwd.add_argument("--url", required=True)
+    cwd.add_argument("--id", required=True)
+
+    rreg = sub.add_parser("result-register", help="站端登记结果版本")
+    rreg.add_argument("--url", required=True)
+    rreg.add_argument("--experiment-id", required=True)
+    rreg.add_argument("--version", required=True)
+    rreg.add_argument("--calibration-id", required=True)
+    rreg.add_argument("--content", required=True, help="小型 JSON 字符串，如 '{\"k\":1}'")
+
+    rget = sub.add_parser("result-get")
+    rget.add_argument("--url", required=True)
+    rget.add_argument("--experiment-id", required=True)
+    rget.add_argument("--version", required=True)
+
+    rlist = sub.add_parser("result-list")
+    rlist.add_argument("--url", required=True)
+
+    rwd = sub.add_parser("result-withdraw", help="站端撤回单个结果版本（永久）")
+    rwd.add_argument("--url", required=True)
+    rwd.add_argument("--experiment-id", required=True)
+    rwd.add_argument("--version", required=True)
+
+    raudit = sub.add_parser("result-audit", help="站端结果/校准追加式审计")
+    raudit.add_argument("--url", required=True)
+
+    # ---- 可追溯电镜结果包：运营端发布 / 领取 / 撤回 / 查询 ----
+    ppub = sub.add_parser("package-publish", help="运营端按发布编号受理清单并求值")
+    ppub.add_argument("--operator", required=True)
+    ppub.add_argument("--id", required=True, help="发布编号")
+    ppub.add_argument("--manifest", required=True,
+                      help="JSON 清单，如 "
+                           "'[{\"type\":\"result\",\"station_id\":\"S1\","
+                           "\"experiment_id\":\"E1\",\"version\":\"v1\"},"
+                           "{\"type\":\"package\",\"package_id\":\"P0\"}]'")
+
+    pfetch = sub.add_parser("package-fetch", help="研究团队凭编号领取结果内容")
+    pfetch.add_argument("--operator", required=True)
+    pfetch.add_argument("--id", required=True)
+
+    pget = sub.add_parser("package-get", help="查发布包（含已撤回包的原清单）")
+    pget.add_argument("--operator", required=True)
+    pget.add_argument("--id", required=True)
+
+    plist = sub.add_parser("package-list")
+    plist.add_argument("--operator", required=True)
+
+    pwd = sub.add_parser("package-withdraw", help="运营员永久撤回结果包")
+    pwd.add_argument("--operator", required=True)
+    pwd.add_argument("--id", required=True)
+    pwd.add_argument("--reason", default="")
+
+    pref = sub.add_parser("package-references", help="查包间引用关系与去重后来源")
+    pref.add_argument("--operator", required=True)
+    pref.add_argument("--id", required=True)
+
+    paudit = sub.add_parser("package-audit")
+    paudit.add_argument("--operator", required=True)
+    paudit.add_argument("--id", default=None)
+
     args = p.parse_args(argv)
 
     try:
@@ -233,6 +330,54 @@ def main(argv=None) -> int:
             _print(StationClient("?", args.url).reservation_state(args.reservation_id))
         elif args.cmd == "station-reservations":
             _print(StationClient("?", args.url).list_reservations())
+        # ---- 可追溯电镜结果包：站端 ----
+        elif args.cmd == "calibration-register":
+            status, body = StationClient("?", args.url).register_calibration(
+                args.id, args.note)
+            print(f"HTTP {status}", file=sys.stderr)
+            _print(body)
+        elif args.cmd == "calibration-confirm":
+            _print(StationClient("?", args.url).confirm_calibration(args.id))
+        elif args.cmd == "calibration-get":
+            _print(StationClient("?", args.url).get_calibration(args.id))
+        elif args.cmd == "calibration-list":
+            _print(StationClient("?", args.url).list_calibrations())
+        elif args.cmd == "calibration-withdraw":
+            _print(StationClient("?", args.url).withdraw_calibration(args.id))
+        elif args.cmd == "result-register":
+            try:
+                content = json.loads(args.content)
+            except json.JSONDecodeError as e:
+                raise SystemExit(f"--content 必须是合法 JSON：{e}")
+            _print(StationClient("?", args.url).register_result(
+                args.experiment_id, args.version, content, args.calibration_id))
+        elif args.cmd == "result-get":
+            _print(StationClient("?", args.url).get_result(
+                args.experiment_id, args.version))
+        elif args.cmd == "result-list":
+            _print(StationClient("?", args.url).list_results())
+        elif args.cmd == "result-withdraw":
+            _print(StationClient("?", args.url).withdraw_result(
+                args.experiment_id, args.version))
+        elif args.cmd == "result-audit":
+            _print(StationClient("?", args.url).result_audit())
+        # ---- 可追溯电镜结果包：运营端 ----
+        elif args.cmd == "package-publish":
+            _print(OperatorClient(args.operator).publish_package(
+                args.id, _parse_manifest(args.manifest)))
+        elif args.cmd == "package-fetch":
+            _print(OperatorClient(args.operator).fetch_package(args.id))
+        elif args.cmd == "package-get":
+            _print(OperatorClient(args.operator).get_package(args.id))
+        elif args.cmd == "package-list":
+            _print(OperatorClient(args.operator).list_packages())
+        elif args.cmd == "package-withdraw":
+            _print(OperatorClient(args.operator).withdraw_package(
+                args.id, args.reason))
+        elif args.cmd == "package-references":
+            _print(OperatorClient(args.operator).package_references(args.id))
+        elif args.cmd == "package-audit":
+            _print(OperatorClient(args.operator).package_audit(args.id))
         return 0
     except ApiError as e:
         _print(e.to_body())

@@ -150,6 +150,53 @@ class StationClient:
             "POST", "/api/reconcile/checkpoint",
             {"checkpoint_id": checkpoint_id, "since": since})[1]
 
+    # ---- 可追溯电镜结果包：校准 / 结果版本（站端域） ----
+    def register_calibration(self, calibration_id: str, note: str = "") -> Tuple[int, Dict[str, Any]]:
+        return self.http.request("POST", "/api/calibrations",
+                                 {"calibration_id": calibration_id, "note": note})
+
+    def confirm_calibration(self, calibration_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "POST", f"/api/calibrations/{_quote(calibration_id)}/confirm", {})[1]
+
+    def withdraw_calibration(self, calibration_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "POST", f"/api/calibrations/{_quote(calibration_id)}/withdraw", {})[1]
+
+    def get_calibration(self, calibration_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "GET", f"/api/calibrations/{_quote(calibration_id)}")[1]
+
+    def list_calibrations(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/calibrations")[1]
+
+    def register_result(self, experiment_id: str, version: str,
+                        content: Any, calibration_id: str) -> Dict[str, Any]:
+        return self.http.request("POST", "/api/results", {
+            "experiment_id": experiment_id, "version": version,
+            "content": content, "calibration_id": calibration_id})[1]
+
+    def withdraw_result(self, experiment_id: str, version: str) -> Dict[str, Any]:
+        return self.http.request(
+            "POST",
+            f"/api/results/{_quote(experiment_id)}/{_quote(version)}/withdraw",
+            {})[1]
+
+    def get_result(self, experiment_id: str, version: str) -> Dict[str, Any]:
+        return self.http.request(
+            "GET", f"/api/results/{_quote(experiment_id)}/{_quote(version)}")[1]
+
+    def list_results(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/results")[1]
+
+    def resolve_refs(self, refs: list) -> Dict[str, Any]:
+        """运营端批量求值：一次只读事务拿到本批引用的当前权威状态与内容。"""
+        return self.http.request("POST", "/api/results/resolve",
+                                 {"refs": refs})[1]
+
+    def result_audit(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/results/audit")[1]
+
     # ---- 演示/测试用故障注入 ----
     def fault_control(self, **kw: Any) -> Dict[str, Any]:
         return self.http.request("POST", "/__fault/control", kw)[1]
@@ -241,3 +288,33 @@ class OperatorClient:
 
     def reservation_requests_advance_all(self) -> Dict[str, Any]:
         return self.http.request("POST", "/api/reservation-requests/advance-all", {})[1]
+
+    # ---- 可追溯电镜结果包：发布 / 领取 / 撤回 / 查询（运营端域） ----
+    def publish_package(self, package_id: str, manifest: list) -> Dict[str, Any]:
+        return self.http.request("POST", "/api/packages",
+                                 {"package_id": package_id, "manifest": manifest})[1]
+
+    def fetch_package(self, package_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "GET", f"/api/packages/{_quote(package_id)}/contents")[1]
+
+    def get_package(self, package_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "GET", f"/api/packages/{_quote(package_id)}")[1]
+
+    def list_packages(self) -> Dict[str, Any]:
+        return self.http.request("GET", "/api/packages")[1]
+
+    def withdraw_package(self, package_id: str, reason: str = "") -> Dict[str, Any]:
+        return self.http.request(
+            "POST", f"/api/packages/{_quote(package_id)}/withdraw",
+            {"reason": reason})[1]
+
+    def package_references(self, package_id: str) -> Dict[str, Any]:
+        return self.http.request(
+            "GET", f"/api/packages/{_quote(package_id)}/references")[1]
+
+    def package_audit(self, package_id: Optional[str] = None) -> Dict[str, Any]:
+        path = (f"/api/packages/{_quote(package_id)}/audit"
+                if package_id else "/api/packages/audit")
+        return self.http.request("GET", path)[1]

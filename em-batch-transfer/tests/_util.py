@@ -104,6 +104,7 @@ class OperatorHarness:
         self.store = OperatorStore(str(self.db_path))
         self.httpd, self.engine = build_operator(
             self.store, self._urls(), port=self.port or 0, timeout=5.0)
+        self.package_store = getattr(self.httpd, "package_store", None)
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
@@ -115,6 +116,9 @@ class OperatorHarness:
             self.httpd.shutdown()
             self.httpd.server_close()
             self.httpd = None
+        if self.package_store is not None:
+            self.package_store.close()
+            self.package_store = None
         if self.store is not None:
             self.store.close()
             self.store = None

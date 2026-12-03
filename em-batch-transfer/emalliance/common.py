@@ -12,6 +12,11 @@ from typing import Any, Dict, List, Optional, Tuple
 ORDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 EXPERIMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 STATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+# 校准编号 / 结果包发布编号：与订单号同形（字母数字与 . _ -）
+CALIBRATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PACKAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# 结果版本号：允许冒号（如 v1:rc2），与实验编号同形
+VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 # 预约号由运营员生成（R- 前缀 + 随机十六进制）；也兼容外部给出的同形编号
 RESERVATION_ID_RE = re.compile(r"^R-[A-Za-z0-9][A-Za-z0-9._-]{1,63}$")
 # 预约/改签/核销的客户端请求号（三类操作各自独立幂等空间）
@@ -145,6 +150,28 @@ POST_POSTED = "posted"
 RECON_WAITING = "WAITING"      # 仍有参与方未确认（失联/尚未记到所需位置），不得结单
 RECON_COMPLETED = "COMPLETED"  # 已结单，statement 固定落库
 
+# ---- 可追溯电镜结果包：校准 / 结果版本 / 发布包状态 ----
+# 校准生命周期：PENDING（待确认）-> CONFIRMED（确认通过）；WITHDRAWN 为永久终态
+CAL_PENDING = "PENDING"
+CAL_CONFIRMED = "CONFIRMED"
+CAL_WITHDRAWN = "WITHDRAWN"
+
+# 结果版本生命周期：REGISTERED（已登记）-> WITHDRAWN（值班员撤回，永久终态）
+RESULT_REGISTERED = "REGISTERED"
+RESULT_WITHDRAWN = "WITHDRAWN"
+
+# 运营端发布包生命周期：
+#   PUBLISHED  发布成功（每次领取仍实时校验全部来源）
+#   WITHDRAWN  运营员永久撤回
+PKG_PUBLISHED = "PUBLISHED"
+PKG_WITHDRAWN = "WITHDRAWN"
+
+# 一次办理（发布/领取）对整套来源同时求值的结论（响应只给状态和原因）：
+EVAL_DELIVERED = "DELIVERED"        # 全套来源同时有效，可发布/可交付
+EVAL_WAITING = "WAITING"            # 校准待确认，或断联等原因暂时无法确认所需状态
+EVAL_UNAVAILABLE = "UNAVAILABLE"    # 有依赖被撤回，永久不可用
+EVAL_ERROR = "ERROR"                # 引用了不存在的来源 / 结构非法（明确报错，非等待）
+
 # 运营员流水（append-only，id 即“记录位置”，供对账单核对因果与覆盖范围）
 J_ORDER_CREATED = "ORDER_CREATED"
 J_ATTEMPT_COMMIT = "ATTEMPT_COMMIT"
@@ -263,3 +290,60 @@ def direction_of(delta: int) -> str:
     if delta > 0:
         return "in"
     return "zero"
+
+
+# ================= 可追溯电镜结果包：清单规范化 =================
+REF_RESULT = "result"    # 明确引用：站点 + 实验编号 + 版本
+REF_PACKAGE = "package"  # 引用已发布的结果包
+
+
+def normalize_manifest(raw_manifest: Any,
+                       known_stations: Optional[set] = None) -> List[Dict[str, str]]:
+    """校验并规范化发布清单。
+
+    清单必须是非空数组；每个条目要么是明确来源
+    ``{"type":"result","station_id","experiment_id","version"}``，
+    要么是包间引用 ``{"type":"package","package_id"}``。
+    规范化只做结构校验与编号裁剪，不判断来源是否存在（存在性由求值阶段判定，
+    且“不存在”是明确报错而不是等待）。返回键序固定的新列表，保留条目原顺序——
+    第一次受理即按该顺序固定所列来源。
+    """
+    if not isinstance(raw_manifest, list) or not raw_manifest:
+        raise ApiError(400, "BAD_REQUEST", "manifest 必须是非空数组")
+    entries: List[Dict[str, str]] = []
+    for i, raw in enumerate(raw_manifest):
+        if not isinstance(raw, dict):
+            raise ApiError(400, "BAD_REQUEST", f"manifest[{i}] 必须是对象")
+        ref_type = raw.get("type")
+        if ref_type == REF_RESULT:
+            sid = require_id(raw.get("station_id"), f"manifest[{i}].station_id",
+                             STATION_ID_RE)
+            if known_stations is not None and sid not in known_stations:
+                raise ApiError(
+                    400, "UNKNOWN_STATION",
+                    f"manifest[{i}] 引用了未配置的站点：{sid}",
+                    {"index": i, "station_id": sid})
+            exp_id = require_id(raw.get("experiment_id"),
+                                f"manifest[{i}].experiment_id", EXPERIMENT_ID_RE)
+            version = require_id(raw.get("version"), f"manifest[{i}].version", VERSION_RE)
+            entries.append({"type": REF_RESULT, "station_id": sid,
+                            "experiment_id": exp_id, "version": version})
+        elif ref_type == REF_PACKAGE:
+            pkg_id = require_id(raw.get("package_id"), f"manifest[{i}].package_id",
+                                PACKAGE_ID_RE)
+            entries.append({"type": REF_PACKAGE, "package_id": pkg_id})
+        else:
+            raise ApiError(
+                400, "BAD_REQUEST",
+                f"manifest[{i}].type 只能是 'result' 或 'package'，收到 {ref_type!r}")
+    return entries
+
+
+def manifest_fingerprint(entries: List[Dict[str, Any]]) -> str:
+    """清单内容指纹：同号提交不同清单即据此拒绝（条目顺序也是清单的一部分）。"""
+    return canonical_hash(entries)
+
+
+def result_ref_key(station_id: str, experiment_id: str, version: str) -> str:
+    """同一原始结果版本的去重键：同站同实验同版本，无论经几条引用路径进入只交付一份。"""
+    return f"{station_id}/{experiment_id}/{version}"

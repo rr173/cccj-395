@@ -29,6 +29,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from .common import (
     ApiError, PHASE_COMMIT, PHASE_POST, PHASE_RELEASE, PHASE_SETTLE,
     RS_BOOKED, RS_HOLDING, RS_RELEASED, RS_SURRENDERED, RS_VERIFIED,
+    CAL_PENDING, CAL_CONFIRMED, CAL_WITHDRAWN,
+    RESULT_REGISTERED, RESULT_WITHDRAWN,
     canonical_hash, new_confirmation_token, utc_now_iso,
 )
 
@@ -129,6 +131,42 @@ CREATE TABLE IF NOT EXISTS station_requests (
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
     PRIMARY KEY (op, request_id)
+);
+
+-- 可追溯电镜结果包（站端域）：校准、结果版本与追加式审计。
+-- 全部只依赖本站 SQLite：运营端断联时站端仍可登记/确认/撤回。
+CREATE TABLE IF NOT EXISTS calibrations (
+    calibration_id TEXT PRIMARY KEY,
+    state          TEXT NOT NULL CHECK (state IN ('PENDING','CONFIRMED','WITHDRAWN')),
+    note           TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL,
+    confirmed_at   TEXT,
+    withdrawn_at   TEXT
+);
+-- 一个结果版本固定一份小型 JSON 内容和一个本站校准编号；内容登记后不可替换，
+-- 更正只能以新版本登记。撤回为永久终态。
+CREATE TABLE IF NOT EXISTS results (
+    experiment_id  TEXT NOT NULL,
+    version        TEXT NOT NULL,
+    content_json   TEXT NOT NULL,
+    calibration_id TEXT NOT NULL,
+    state          TEXT NOT NULL CHECK (state IN ('REGISTERED','WITHDRAWN')),
+    created_at     TEXT NOT NULL,
+    withdrawn_at   TEXT,
+    PRIMARY KEY (experiment_id, version),
+    FOREIGN KEY (experiment_id) REFERENCES experiments(experiment_id),
+    FOREIGN KEY (calibration_id) REFERENCES calibrations(calibration_id)
+);
+CREATE INDEX IF NOT EXISTS idx_results_calibration ON results(calibration_id);
+-- 追加式审计：结果包的每一次登记/确认/撤回都可追溯
+CREATE TABLE IF NOT EXISTS result_audit (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    ref_type    TEXT NOT NULL,               -- calibration / result
+    ref_id      TEXT NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '',
+    payload_json TEXT
 );
 """
 
@@ -1382,3 +1420,335 @@ class StationStore:
             except BaseException:
                 self._safe_rollback()
                 raise
+
+    # ================= 可追溯电镜结果包：校准 / 结果版本 =================
+    # 校准与结果都由本站管理，所有写操作只碰本站 SQLite，运营端断联时照常办理。
+    # 撤回是永久终态；结果版本内容一经登记不可替换，更正只能登记新版本。
+
+    AUDIT_CAL_REGISTER = "calibration_registered"
+    AUDIT_CAL_CONFIRM = "calibration_confirmed"
+    AUDIT_CAL_WITHDRAW = "calibration_withdrawn"
+    AUDIT_RESULT_REGISTER = "result_registered"
+    AUDIT_RESULT_WITHDRAW = "result_withdrawn"
+
+    def _audit_locked(self, action: str, ref_type: str, ref_id: str,
+                      detail: str = "", payload: Any = None) -> None:
+        self._conn.execute(
+            "INSERT INTO result_audit(ts, action, ref_type, ref_id, detail, payload_json)"
+            " VALUES (?,?,?,?,?,?)",
+            (utc_now_iso(), action, ref_type, ref_id, detail,
+             json.dumps(payload, ensure_ascii=False) if payload is not None else None))
+
+    def _calibration_view(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {"calibration_id": row["calibration_id"], "state": row["state"],
+                "note": row["note"], "created_at": row["created_at"],
+                "confirmed_at": row["confirmed_at"], "withdrawn_at": row["withdrawn_at"]}
+
+    def register_calibration(self, calibration_id: str, note: str = "") -> Dict[str, Any]:
+        """登记校准，初始为待确认 PENDING（同号重试幂等，且不改变既有状态）。"""
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT * FROM calibrations WHERE calibration_id=?",
+                    (calibration_id,)).fetchone()
+                if row is not None:
+                    self._conn.execute("COMMIT")
+                    view = self._calibration_view(row)
+                    view["duplicate"] = True
+                    return view
+                ts = utc_now_iso()
+                self._conn.execute(
+                    "INSERT INTO calibrations(calibration_id, state, note, created_at)"
+                    " VALUES (?,?,?,?)", (calibration_id, CAL_PENDING, note, ts))
+                self._audit_locked(self.AUDIT_CAL_REGISTER, "calibration",
+                                   calibration_id, "校准登记为待确认", {"note": note})
+                row = self._conn.execute(
+                    "SELECT * FROM calibrations WHERE calibration_id=?",
+                    (calibration_id,)).fetchone()
+                self._conn.execute("COMMIT")
+                view = self._calibration_view(row)
+                view["duplicate"] = False
+                return view
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    def confirm_calibration(self, calibration_id: str) -> Dict[str, Any]:
+        """确认校准通过。待确认 -> 已确认；重复确认幂等；已撤回的永久不可恢复。"""
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT * FROM calibrations WHERE calibration_id=?",
+                    (calibration_id,)).fetchone()
+                if row is None:
+                    raise ApiError(404, "CALIBRATION_NOT_FOUND",
+                                   f"本站没有校准 {calibration_id} 的记录，无法确认",
+                                   {"calibration_id": calibration_id})
+                if row["state"] == CAL_WITHDRAWN:
+                    raise ApiError(
+                        409, "CALIBRATION_WITHDRAWN",
+                        f"校准 {calibration_id} 已撤回，撤回永久生效，不能再确认",
+                        {"calibration_id": calibration_id, "state": CAL_WITHDRAWN})
+                duplicate = row["state"] == CAL_CONFIRMED
+                if not duplicate:
+                    ts = utc_now_iso()
+                    self._conn.execute(
+                        "UPDATE calibrations SET state=?, confirmed_at=? "
+                        "WHERE calibration_id=?", (CAL_CONFIRMED, ts, calibration_id))
+                    self._audit_locked(self.AUDIT_CAL_CONFIRM, "calibration",
+                                       calibration_id, "校准确认通过")
+                row = self._conn.execute(
+                    "SELECT * FROM calibrations WHERE calibration_id=?",
+                    (calibration_id,)).fetchone()
+                self._conn.execute("COMMIT")
+                view = self._calibration_view(row)
+                view["duplicate"] = duplicate
+                return view
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    def get_calibration(self, calibration_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM calibrations WHERE calibration_id=?",
+                (calibration_id,)).fetchone()
+            return self._calibration_view(row) if row else None
+
+    def list_calibrations(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM calibrations ORDER BY rowid").fetchall()
+            return [self._calibration_view(r) for r in rows]
+
+    def _result_view(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "experiment_id": row["experiment_id"], "version": row["version"],
+            "content": json.loads(row["content_json"]),
+            "calibration_id": row["calibration_id"], "state": row["state"],
+            "created_at": row["created_at"], "withdrawn_at": row["withdrawn_at"],
+        }
+
+    def register_result(self, experiment_id: str, version: str,
+                        content: Any, calibration_id: str) -> Dict[str, Any]:
+        """按本站已登记实验编号 + 版本号登记一份结果。
+
+        - 实验与校准都必须已在本站登记（普通实验登记、预约核销产生的实验均可，
+          过去登记的实验也可补录结果）；
+        - 同一 (实验, 版本) 只能登记一次，已有版本内容不能被替换，更正用新版本；
+        - 登记时不要求校准已确认（可先登记，确认通过后关联结果才有资格发布），
+          但校准必须存在。
+        """
+        # 小型 JSON 内容：HTTP 层已解析，这里再确保可序列化且非二进制等非法类型
+        try:
+            content_text = json.dumps(content, ensure_ascii=False)
+        except (TypeError, ValueError) as e:
+            raise ApiError(400, "BAD_REQUEST", f"content 必须是可 JSON 序列化的值：{e}")
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if self._conn.execute(
+                        "SELECT 1 FROM experiments WHERE experiment_id=?",
+                        (experiment_id,)).fetchone() is None:
+                    raise ApiError(
+                        404, "EXPERIMENT_NOT_FOUND",
+                        f"本站没有实验 {experiment_id} 的登记，不能为其登记结果；"
+                        "请先登记实验（含预约核销产生的实验）",
+                        {"experiment_id": experiment_id})
+                cal = self._conn.execute(
+                    "SELECT * FROM calibrations WHERE calibration_id=?",
+                    (calibration_id,)).fetchone()
+                if cal is None:
+                    raise ApiError(
+                        404, "CALIBRATION_NOT_FOUND",
+                        f"结果引用的校准 {calibration_id} 在本站不存在，须先登记校准",
+                        {"calibration_id": calibration_id})
+                existing = self._conn.execute(
+                    "SELECT * FROM results WHERE experiment_id=? AND version=?",
+                    (experiment_id, version)).fetchone()
+                if existing is not None:
+                    raise ApiError(
+                        409, "RESULT_VERSION_EXISTS",
+                        f"实验 {experiment_id} 的版本 {version} 已登记，"
+                        "已有版本内容不能被替换；更正结果请登记新版本",
+                        {"experiment_id": experiment_id, "version": version,
+                         "state": existing["state"]})
+                ts = utc_now_iso()
+                self._conn.execute(
+                    "INSERT INTO results(experiment_id, version, content_json,"
+                    " calibration_id, state, created_at) VALUES (?,?,?,?,?,?)",
+                    (experiment_id, version, content_text, calibration_id,
+                     RESULT_REGISTERED, ts))
+                self._audit_locked(
+                    self.AUDIT_RESULT_REGISTER, "result",
+                    f"{experiment_id}/{version}",
+                    f"登记结果版本，关联校准 {calibration_id}",
+                    {"experiment_id": experiment_id, "version": version,
+                     "calibration_id": calibration_id, "content": content})
+                row = self._conn.execute(
+                    "SELECT * FROM results WHERE experiment_id=? AND version=?",
+                    (experiment_id, version)).fetchone()
+                self._conn.execute("COMMIT")
+                return self._result_view(row)
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    def withdraw_result(self, experiment_id: str, version: str) -> Dict[str, Any]:
+        """值班员撤回一个结果版本，永久生效；重复撤回执上幂等。"""
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT * FROM results WHERE experiment_id=? AND version=?",
+                    (experiment_id, version)).fetchone()
+                if row is None:
+                    raise ApiError(
+                        404, "RESULT_NOT_FOUND",
+                        f"本站没有实验 {experiment_id} 版本 {version} 的结果记录",
+                        {"experiment_id": experiment_id, "version": version})
+                duplicate = row["state"] == RESULT_WITHDRAWN
+                if not duplicate:
+                    ts = utc_now_iso()
+                    self._conn.execute(
+                        "UPDATE results SET state=?, withdrawn_at=?"
+                        " WHERE experiment_id=? AND version=?",
+                        (RESULT_WITHDRAWN, ts, experiment_id, version))
+                    self._audit_locked(
+                        self.AUDIT_RESULT_WITHDRAW, "result",
+                        f"{experiment_id}/{version}",
+                        f"值班员撤回结果版本（关联校准 {row['calibration_id']}）")
+                row = self._conn.execute(
+                    "SELECT * FROM results WHERE experiment_id=? AND version=?",
+                    (experiment_id, version)).fetchone()
+                self._conn.execute("COMMIT")
+                view = self._result_view(row)
+                view["duplicate"] = duplicate
+                return view
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    def withdraw_calibration_batch(self, calibration_id: str) -> Dict[str, Any]:
+        """撤回整批校准：校准本身与其关联的全部结果版本一并永久撤回。
+
+        同一校准可覆盖多个实验，因此这里按 calibration_id 批量撤回所有关联结果；
+        已撤回的结果/校准保持终态，重复调用幂等。
+        """
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                cal = self._conn.execute(
+                    "SELECT * FROM calibrations WHERE calibration_id=?",
+                    (calibration_id,)).fetchone()
+                if cal is None:
+                    raise ApiError(
+                        404, "CALIBRATION_NOT_FOUND",
+                        f"本站没有校准 {calibration_id} 的记录，无法整批撤回",
+                        {"calibration_id": calibration_id})
+                ts = utc_now_iso()
+                affected = self._conn.execute(
+                    "SELECT experiment_id, version, state FROM results"
+                    " WHERE calibration_id=? AND state=?",
+                    (calibration_id, RESULT_REGISTERED)).fetchall()
+                for r in affected:
+                    self._conn.execute(
+                        "UPDATE results SET state=?, withdrawn_at=?"
+                        " WHERE experiment_id=? AND version=?",
+                        (RESULT_WITHDRAWN, ts, r["experiment_id"], r["version"]))
+                    self._audit_locked(
+                        self.AUDIT_RESULT_WITHDRAW, "result",
+                        f"{r['experiment_id']}/{r['version']}",
+                        f"整批撤回校准 {calibration_id} 联动撤回结果版本")
+                cal_duplicate = cal["state"] == CAL_WITHDRAWN
+                if not cal_duplicate:
+                    self._conn.execute(
+                        "UPDATE calibrations SET state=?, withdrawn_at=?"
+                        " WHERE calibration_id=?",
+                        (CAL_WITHDRAWN, ts, calibration_id))
+                    self._audit_locked(
+                        self.AUDIT_CAL_WITHDRAW, "calibration", calibration_id,
+                        f"整批撤回校准，联动撤回结果版本 {len(affected)} 个",
+                        {"affected_results": [
+                            {"experiment_id": r["experiment_id"], "version": r["version"]}
+                            for r in affected]})
+                cal_row = self._conn.execute(
+                    "SELECT * FROM calibrations WHERE calibration_id=?",
+                    (calibration_id,)).fetchone()
+                self._conn.execute("COMMIT")
+                return {
+                    "calibration": self._calibration_view(cal_row),
+                    "withdrawn_results": [
+                        {"experiment_id": r["experiment_id"], "version": r["version"]}
+                        for r in affected],
+                    "duplicate": cal_duplicate,
+                }
+            except BaseException:
+                self._safe_rollback()
+                raise
+
+    def get_result(self, experiment_id: str, version: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM results WHERE experiment_id=? AND version=?",
+                (experiment_id, version)).fetchone()
+            return self._result_view(row) if row else None
+
+    def list_results(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM results ORDER BY rowid").fetchall()
+            return [self._result_view(r) for r in rows]
+
+    # ---------- 运营端批量求值：一次调用拿到本批引用的当前权威状态 ----------
+    # 单次只读事务保证“本次办理期间”同一批引用取自同一数据库快照（同时有效口径）。
+    def resolve_refs(self, refs: List[Dict[str, str]]) -> Dict[str, Any]:
+        with self._lock:
+            out: List[Dict[str, Any]] = []
+            for ref in refs:
+                exp_id, version = ref["experiment_id"], ref["version"]
+                row = self._conn.execute(
+                    "SELECT r.*, c.state AS cal_state FROM results r"
+                    " JOIN calibrations c ON c.calibration_id = r.calibration_id"
+                    " WHERE r.experiment_id=? AND r.version=?",
+                    (exp_id, version)).fetchone()
+                item: Dict[str, Any] = {"experiment_id": exp_id, "version": version}
+                if row is None:
+                    # 区分“结果从不存在”与“实验存在但无此版本”，原因都明确报错而非等待
+                    exp_exists = self._conn.execute(
+                        "SELECT 1 FROM experiments WHERE experiment_id=?",
+                        (exp_id,)).fetchone() is not None
+                    item.update(state="not_found",
+                                reason="RESULT_VERSION_NOT_FOUND",
+                                experiment_registered=exp_exists)
+                elif row["state"] == RESULT_WITHDRAWN:
+                    item.update(state="result_withdrawn",
+                                reason="RESULT_VERSION_WITHDRAWN",
+                                calibration_id=row["calibration_id"],
+                                calibration_state=row["cal_state"])
+                elif row["cal_state"] == CAL_WITHDRAWN:
+                    item.update(state="calibration_withdrawn",
+                                reason="CALIBRATION_WITHDRAWN",
+                                calibration_id=row["calibration_id"],
+                                calibration_state=CAL_WITHDRAWN)
+                elif row["cal_state"] == CAL_PENDING:
+                    item.update(state="pending",
+                                reason="CALIBRATION_PENDING",
+                                calibration_id=row["calibration_id"],
+                                calibration_state=CAL_PENDING)
+                else:
+                    item.update(state="valid", reason="OK",
+                                calibration_id=row["calibration_id"],
+                                calibration_state=CAL_CONFIRMED,
+                                content=json.loads(row["content_json"]))
+                out.append(item)
+            return {"station_id": self.station_id, "results": out}
+
+    def list_result_audit(self, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM result_audit ORDER BY id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+            return [dict(r) for r in rows]
